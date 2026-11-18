@@ -408,6 +408,23 @@ def test_initialization_actor_failure_removes_only_owned_actors(monkeypatch, fai
     assert interface._TQ_STORAGE is None
 
 
+def test_controller_config_is_published_after_lock_managers_start(monkeypatch):
+    controller = _mock_controller_initialization(monkeypatch)
+    handle = controller.options.return_value.remote.return_value
+    lock_settings = (1, 10)
+    monkeypatch.setattr(interface, "_lock_settings", lambda: lock_settings)
+
+    def start_managers(settings):
+        assert settings == lock_settings
+        handle.store_config.remote.assert_not_called()
+
+    start = MagicMock(side_effect=start_managers)
+    monkeypatch.setattr(interface, "_start_lock_managers", start)
+    interface.init()
+    start.assert_called_once_with(lock_settings)
+    handle.store_config.remote.assert_called_once()
+
+
 def test_racing_controller_creator_does_not_kill_winner(monkeypatch):
     controller, storage = _mock_full_initialization(monkeypatch)
     existing = MagicMock()

@@ -287,6 +287,9 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
                 final_conf = _maybe_create_tq_storage(final_conf, reserved_cpus=reserved_cpus, rollback=rollback)
             else:
                 final_conf = _maybe_create_tq_storage(final_conf)
+            if lock_settings is not None:
+                _start_lock_managers(lock_settings)
+                rollback.callback(_close_lock_managers)
             ray.get(_TQ_CONTROLLER.store_config.remote(final_conf))
         except Exception:
             if affinity_enabled:
@@ -296,7 +299,6 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
         rollback.pop_all()
 
     _TQ_IS_OWNER = True
-    _start_lock_managers(lock_settings)
     logger.info(f"TransferQueue config: {final_conf}")
 
     # start Prometheus metrics exporter if enabled
