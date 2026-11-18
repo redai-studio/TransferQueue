@@ -71,6 +71,8 @@ class StorageManager(ABC):
     """Base class for storage layer. It defines the interface for data operations and
     generally provides handshake & notification capabilities."""
 
+    _require_production_ack = False
+
     def __init__(
         self,
         controller_info: ZMQServerInfo,
@@ -227,6 +229,9 @@ class StorageManager(ABC):
         field_schema: dict[str, dict[str, Any]],
         custom_backend_meta: dict[int, dict[str, Any]] | None = None,
         ready: bool = True,
+        user_custom_meta: dict[int, dict[str, Any]] | None = None,
+        *,
+        require_ack: bool = False,
     ) -> bool:
         """
         Notify controller that new data is stored.
@@ -237,16 +242,20 @@ class StorageManager(ABC):
             field_schema: Columnar field schema {field_name: {dtype, shape, is_nested, ...}}.
             custom_backend_meta: Per-field custom_meta for each sample, in {global_index: {field: custom_meta}} format.
             ready: Whether consumers may see the data now; False for a kv_update with finalize=False.
+            user_custom_meta: Sampler metadata published with readiness.
+            require_ack: Fail if the payload could not be confirmed ready by the controller.
 
         Returns:
-            True if the controller recorded the data. False if no ACK arrived (the outcome is
-            unknown) or the partition no longer exists (the data is dropped, with a warning).
-
-        Raises:
-            RuntimeError: If the controller failed to record the data, e.g. on a dtype conflict.
+            True if the controller recorded the data. False if no ACK arrived or the
+            partition was removed. Strict callers and Mooncake raise in either case.
         """
 
+        require_ack = require_ack or self._require_production_ack
         if not self.controller_info:
+            if require_ack:
+                raise RuntimeError(
+                    f"Storage manager {self.storage_manager_id} has no controller for production-status notification"
+                )
             logger.warning(f"No controller connected for storage manager {self.storage_manager_id}")
             return False
 
@@ -274,6 +283,7 @@ class StorageManager(ABC):
                 "field_schema": normalized_field_schema,
                 "custom_backend_meta": custom_backend_meta,
                 "ready": ready,
+                "user_custom_meta": user_custom_meta,
             },
         ).serialize()
 
@@ -282,6 +292,10 @@ class StorageManager(ABC):
             self._notify_loop,
         )
         accepted = await asyncio.wrap_future(thread_future)
+        if require_ack and accepted is not True:
+            if accepted is None:
+                raise TimeoutError(f"No production-status ACK for partition {partition_id!r}")
+            raise RuntimeError(f"Controller rejected the production-status update for partition {partition_id!r}")
         if accepted is False:
             logger.warning(
                 f"[{self.storage_manager_id}]: Partition {partition_id!r} no longer exists; "
@@ -331,7 +345,7 @@ class StorageManager(ABC):
         )
         if response_msg.request_type == ZMQRequestType.REQUEST_ERROR:
             raise RuntimeError(f"Controller failed to record written data: {response_msg.body['message']}")
-        return bool(response_msg.body["success"])
+        return response_msg.body["success"] is True
 
     @abstractmethod
     async def put_data(
@@ -852,11 +866,24 @@ class KVStorageManager(StorageManager):
         # Get current data partition id
         partition_id = metadata.partition_ids[0]
 
+        # Forward any user-defined custom_meta carried on the BatchMeta so it lands
+        # atomically with the readiness notification (avoids the put/set_custom_meta
+        # race for streaming consumers). Only sent when at least one sample has it.
+        user_custom_meta_list = metadata.get_all_custom_meta()
+        user_custom_meta: dict[int, dict[str, Any]] | None = None
+        if any(user_custom_meta_list):
+            user_custom_meta = {
+                metadata.global_indexes[i]: user_custom_meta_list[i]
+                for i in range(len(user_custom_meta_list))
+                if user_custom_meta_list[i]
+            }
+
         await self.notify_data_update(
             partition_id,
             metadata.global_indexes,
             field_schema,
             per_field_custom_backend_meta,
+            user_custom_meta=user_custom_meta,
         )
 
     async def get_data(

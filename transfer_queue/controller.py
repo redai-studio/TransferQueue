@@ -400,6 +400,15 @@ class DataPartitionStatus:
     keys_mapping: dict[str, int] = field(default_factory=dict)  # key -> global_idx
     revert_keys_mapping: dict[int, str] = field(default_factory=dict)  # global_idx -> key
 
+    # ── Streaming end-of-stream tracking (no preset global batch) ──────────────
+    # The producer marks the final batch via is_last; drain ends when every
+    # actually-inserted sample is consumed, instead of relying on the partition
+    # being pre-allocated to global_batch_size and a tensor-wide .all().
+    production_completed: bool = False  # set once the is_last batch's data is ready
+    actual_sample_count: int = 0  # samples actually inserted (sum of insert batch_sizes)
+    pending_last_indexes: set[int] = field(default_factory=set)  # is_last batch indexes
+    has_pending_last: bool = False  # is_last announced, completion not yet flipped
+    pending_last_fields: set[str] = field(default_factory=set)  # producer fields from is_last batch
     # Linked fields hold no payload of their own and read a PUBLIC_PARTITION row's instead
     links: dict[int, dict[str, int]] = field(default_factory=dict)  # global_idx -> {field: public global_idx}
     linked_by: dict[int, set[int]] = field(default_factory=dict)  # public global_idx -> global_idxs linking to it
@@ -408,8 +417,20 @@ class DataPartitionStatus:
     ever_linked: set[int] = field(default_factory=set)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        # Controller checkpoints pickle partitions; ones saved before kv_link have no links.
-        self.__dict__.update({"links": {}, "linked_by": {}, "ever_linked": set(), **state})
+        # Checkpoints predating streaming or links omit these fields.
+        self.__dict__.update(
+            {
+                "links": {},
+                "linked_by": {},
+                "ever_linked": set(),
+                "production_completed": False,
+                "actual_sample_count": 0,
+                "pending_last_indexes": set(),
+                "has_pending_last": False,
+                "pending_last_fields": set(),
+                **state,
+            }
+        )
 
     # Dynamic configuration - these are computed from the current state
     @property
@@ -545,6 +566,7 @@ class DataPartitionStatus:
         field_schema: dict[str, dict[str, Any]],
         custom_backend_meta: dict[int, dict[str, Any]] | None = None,
         ready: bool = True,
+        user_custom_meta: dict[int, dict[str, Any]] | None = None,
     ) -> bool:
         """
         Update production status for specific samples and fields.
@@ -562,6 +584,11 @@ class DataPartitionStatus:
                 custom metadata provided by storage backend
             ready: Whether consumers may see these cells. False records the stored
                 value (field metadata) but hides it until a finalizing kv_update.
+            user_custom_meta: Optional user-defined per-sample custom_meta in
+                {global_index: {...}} format. When provided, it is written
+                BEFORE production_status is flipped to ready, so any sample a
+                sampler observes as ready is guaranteed to carry its custom_meta
+                (eliminates the put/set_custom_meta race for streaming consumers).
 
         Returns:
             True if update was successful, False on error
@@ -598,6 +625,11 @@ class DataPartitionStatus:
                 required_fields = len(self.field_name_mapping)
                 self.ensure_fields_capacity(required_fields)
 
+            # Write user custom_meta BEFORE marking samples ready, so a sampler
+            # that observes production_status==1 always sees the custom_meta too.
+            if user_custom_meta:
+                self.set_custom_meta(user_custom_meta)
+
             # Update production status
             if self.production_status is not None and global_indices and field_names:
                 field_indices = [self.field_name_mapping.get(f) for f in field_names]
@@ -611,6 +643,11 @@ class DataPartitionStatus:
 
             # A written value replaces the link it lands on; KV puts refuse linked fields up front.
             self._drop_links(global_indices, field_names)
+            # Streaming end-of-stream: the producer announced the final batch at
+            # insert time (pending_last_indexes); flip production_completed only now
+            # that those samples are actually marked ready, so consumers never see
+            # "completed" before the last batch's data has landed.
+            self._maybe_mark_production_completed()
 
             return True
 
@@ -642,6 +679,37 @@ class DataPartitionStatus:
             dtype = incoming.get("dtype")
             if dtype is not None and existing.dtype is not None and dtype != existing.dtype:
                 raise ValueError(f"Field {name!r} dtype mismatch: {existing.dtype} != {dtype}")
+
+    def _maybe_mark_production_completed(self) -> None:
+        """Flip ``production_completed`` once every sample of the is_last batch
+        (``pending_last_indexes``) is produced for the producer's own fields.
+
+        No-op until the producer marked a final batch (``has_pending_last``).
+        Only the producer's declared fields (``pending_last_fields``) are required
+        — not downstream-backfilled columns (advantages, ref_log_probs) that the
+        producer never writes. Reached from the NOTIFY_DATA_UPDATE / GET_META insert
+        path, which is serialized on the single request-handling thread.
+        """
+        if self.production_completed or not self.has_pending_last:
+            return
+        if not self.pending_last_indexes:
+            return
+        if self.production_status is None or self.total_fields_num == 0:
+            return
+        idx = sorted(self.pending_last_indexes)
+        # is_last indexes may exceed the tensor if an earlier batch's notify
+        # arrives before the final batch's data grows it → not ready yet.
+        if idx[-1] >= self.allocated_samples_num:
+            return
+        col_indices = [self.field_name_mapping[f] for f in self.pending_last_fields if f in self.field_name_mapping]
+        if not col_indices:
+            return
+        rows = self.production_status[torch.tensor(idx)][:, torch.tensor(sorted(col_indices))]
+        if bool((rows == 1).all().item()):
+            self.production_completed = True
+            logger.debug(
+                f"Partition {self.partition_id}: production_completed (actual_sample_count={self.actual_sample_count})"
+            )
 
     def _update_field_metadata(
         self,
@@ -685,8 +753,17 @@ class DataPartitionStatus:
         try:
             _, consumption_status = self.get_consumption_status(task_name, mask=False)
 
-            if consumption_status.numel() > 0 and global_indices:
-                consumption_status[global_indices] = 1
+            if global_indices:
+                # mask=False does not expand the tensor; grow it here so a write to
+                # a high index never silently drops a consumed mark (→ drain deadlock).
+                required_len = max(global_indices) + 1
+                if consumption_status.shape[0] < required_len:
+                    grown = torch.zeros(required_len, dtype=consumption_status.dtype)
+                    grown[: consumption_status.shape[0]] = consumption_status
+                    self.consumption_status[task_name] = grown
+                    consumption_status = grown
+                if consumption_status.numel() > 0:
+                    consumption_status[global_indices] = 1
         except Exception as e:
             logger.error(
                 f"Error marking samples consumed for partition {self.partition_id}, task {task_name}: {e}. "
@@ -695,6 +772,71 @@ class DataPartitionStatus:
             )
 
     # ==================== Consumption Status Interface ====================
+    def is_stream_drained(self, task_name: str) -> bool:
+        """Streaming end-of-stream test: producer done (``production_completed``)
+        AND every actually-inserted sample consumed by ``task_name``.
+
+        Counts consumed samples over the activated ``global_indexes`` (not a
+        tensor-wide ``.all()``), so unactivated pre-allocated rows never block
+        drain and index allocation need not be contiguous.
+        """
+        if not self.production_completed:
+            return False
+        if self.actual_sample_count <= 0:
+            return False
+        if task_name not in self.consumption_status:
+            return False
+        active = sorted(self.global_indexes)
+        if len(active) < self.actual_sample_count:
+            return False
+        cons = self.consumption_status[task_name]
+        if cons.numel() == 0:
+            return False
+        # The per-task consumption tensor grows lazily and may be shorter than
+        # max(active)+1; pad a read-only copy (zeros = unconsumed) so indexing is
+        # safe without mutating stored state (mark_consumed grows it on writes).
+        required_len = active[-1] + 1
+        if cons.shape[0] < required_len:
+            padded = torch.zeros(required_len, dtype=cons.dtype)
+            padded[: cons.shape[0]] = cons
+            cons = padded
+        idx = torch.tensor(active, dtype=torch.long)
+        consumed = int((cons[idx] == 1).sum().item())
+        return consumed >= self.actual_sample_count
+
+    def are_unconsumed_fields_ready(self, task_name: str, field_names: list[str]) -> bool:
+        """Return True once producer EOS and requested fields are ready."""
+        if not self.production_completed:
+            return False
+        active = sorted(self.global_indexes)
+        if len(active) < self.actual_sample_count:
+            return False
+        if not field_names:
+            return True
+        if any(field_name not in self.field_name_mapping for field_name in field_names):
+            return False
+
+        cons = self.consumption_status.get(task_name)
+        if cons is None or cons.numel() == 0:
+            unconsumed = active
+        else:
+            required_len = active[-1] + 1 if active else 0
+            if cons.shape[0] < required_len:
+                padded = torch.zeros(required_len, dtype=cons.dtype)
+                padded[: cons.shape[0]] = cons
+                cons = padded
+            active_consumed = (cons[torch.tensor(active, dtype=torch.long)] == 1).tolist()
+            unconsumed = [idx for idx, consumed in zip(active, active_consumed, strict=False) if not consumed]
+
+        if not unconsumed:
+            return True
+        if unconsumed[-1] >= self.allocated_samples_num:
+            return False
+
+        col_indices = [self.field_name_mapping[field_name] for field_name in field_names]
+        rows = self.production_status[torch.tensor(unconsumed, dtype=torch.long)][:, torch.tensor(col_indices)]
+        return bool((rows == 1).all().item())
+
     def get_consumption_status(self, task_name: str, mask: bool = False) -> tuple[Tensor, Tensor]:
         """
         Get or create consumption status for a specific task.
@@ -1269,6 +1411,7 @@ class TransferQueueController:
         field_schema: dict[str, dict[str, Any]],
         custom_backend_meta: dict[int, dict[str, Any]] | None = None,
         ready: bool = True,
+        user_custom_meta: dict[int, dict[str, Any]] | None = None,
     ) -> bool:
         """
         Update production status for specific samples and fields in a partition.
@@ -1280,6 +1423,8 @@ class TransferQueueController:
             field_schema: Columnar field schema {field_name: {dtype, shape, is_nested, ...}}
             custom_backend_meta: Optional custom backend metadata
             ready: False keeps the written cells hidden from consumers (unfinalized kv_update)
+            user_custom_meta: Optional user-defined per-sample custom_meta in
+                {global_index: {...}} format, written atomically before ready.
 
         Returns:
             True if update was successful, False otherwise
@@ -1294,11 +1439,15 @@ class TransferQueueController:
             return False
 
         success = partition.update_production_status(
-            global_indexes, field_names, field_schema, custom_backend_meta, ready=ready
+            global_indexes,
+            field_names,
+            field_schema,
+            custom_backend_meta,
+            ready=ready,
+            user_custom_meta=user_custom_meta,
         )
         if success and partition_id == PUBLIC_PARTITION:
-            # Linking rows read the rewritten payload, so they take on its readiness (an
-            # unfinalized kv_update stays hidden behind links too) and its shape.
+            # Rewritten payloads also update readiness and shape on linked rows.
             for other in self.partitions.values():
                 for source in set(global_indexes) & other.linked_by.keys():
                     for idx in list(other.linked_by[source]):
@@ -1332,6 +1481,58 @@ class TransferQueueController:
             return None, None
 
         return partition.get_consumption_status(task_name, mask=True)
+
+    def check_stream_drained(self, partition_id: str, task_name: str) -> bool:
+        """Streaming end-of-stream test for a (partition, task).
+
+        Returns True iff the producer announced completion (``production_completed``)
+        AND every actually-inserted sample of the partition has been consumed by
+        ``task_name``.  Used in place of ``check_consumption_status`` on the
+        no-preset-global-batch path, where a tensor-wide ``.all()`` would either
+        fire early (dynamic growth) or never (unactivated pre-allocated rows).
+        """
+        partition = self._get_partition(partition_id)
+        if not partition:
+            return False
+        return partition.is_stream_drained(task_name)
+
+    def check_window_drained(self, partition_id: str, task_name: str, window_id: int, window_quota: int | None) -> bool:
+        """Per-window end-of-stream test for a (partition, task, window).
+
+        Returns True iff the sampler has globally dispatched ``window_quota``
+        samples for ``window_id`` (a rollout-mini window), OR the whole partition
+        is drained (covers an under-produced final window whose quota can never
+        be reached).  Falls back to the partition-level test when the active
+        sampler has no per-window notion (e.g. a non-streaming sampler).
+        """
+        partition = self._get_partition(partition_id)
+        if not partition:
+            return False
+        is_window_drained = getattr(self.sampler, "is_window_drained", None)
+        if is_window_drained is None:
+            return partition.is_stream_drained(task_name)
+        return is_window_drained(
+            partition_id,
+            task_name,
+            window_id,
+            window_quota,
+            production_done=bool(partition.production_completed),
+            partition_drained=partition.is_stream_drained(task_name),
+        )
+
+    def check_production_completed(self, partition_id: str) -> bool:
+        """Producer-side completion test for a partition (no consumption involved).
+
+        Returns True iff the partition exists and its producer has declared the
+        final batch via ``is_last`` AND that batch's data is ready
+        (``production_completed``).  This is the no-preset-global-batch replacement
+        for the ``production_status.all()`` admission gate, which relied on the
+        partition being pre-allocated to exactly ``global_batch_size``.
+        """
+        partition = self._get_partition(partition_id)
+        if not partition:
+            return False
+        return bool(partition.production_completed)
 
     def get_production_status(self, partition_id: str, data_fields: list[str]) -> tuple[Tensor | None, Tensor | None]:
         """
@@ -1399,6 +1600,8 @@ class TransferQueueController:
         task_name: str | None = None,
         batch_size: int | None = None,
         sampling_config: dict[str, Any] | None = None,
+        token_budget: int | None = None,
+        is_last: bool = False,
         *args,
         **kwargs,
     ) -> BatchMeta:
@@ -1414,7 +1617,15 @@ class TransferQueueController:
                 - mode="force_fetch": Get metadata for unconsumed samples without sampling
                                       (excludes already consumed samples)
             task_name: Name of the consumer task (required for fetch modes)
-            batch_size: Number of samples to retrieve
+            batch_size: Number of samples to retrieve (sample-count fetch mode).
+                Mutually exclusive with ``token_budget``.
+            sampling_config: Sampler-specific kwargs (e.g. dp_rank, dp_size).
+            token_budget: If provided, switch to token-budget fetch mode. The
+                configured sampler (must be a streaming token-aware sampler such
+                as :class:`StreamingTokenBudgetSampler`) returns a slice whose
+                accumulated ``total_lengths`` reaches ``token_budget``. The
+                sampler decides readiness, so the controller skips the
+                "wait until N ready" loop and asks the sampler directly.
             *args: Additional positional arguments
             **kwargs: Additional keyword arguments
 
@@ -1449,52 +1660,57 @@ class TransferQueueController:
             # register global_indexes in partition
             partition.global_indexes.update(batch_global_indexes)
 
+            # Streaming end-of-stream bookkeeping. Only insert puts reach here, so
+            # actual_sample_count counts each sample once (backfill puts carry
+            # metadata and skip this branch).
+            partition.actual_sample_count += batch_size
+            if is_last:
+                partition.pending_last_indexes.update(batch_global_indexes)
+                partition.has_pending_last = True
+                if data_fields:
+                    partition.pending_last_fields.update(data_fields)
+
+                partition._maybe_mark_production_completed()
+
             return self.generate_batch_meta(partition_id, batch_global_indexes, data_fields, mode)
 
         if mode == "fetch":
             assert task_name is not None
-            # Find ready samples within current data partition and package into BatchMeta when reading
+            if token_budget is not None and batch_size is not None:
+                raise ValueError("token_budget and batch_size are mutually exclusive")
+            if batch_size is None and token_budget is None:
+                raise ValueError("must provide batch_size or token_budget in fetch mode")
 
-            if batch_size is None:
-                raise ValueError("must provide batch_size in fetch mode")
-
-            # ready_for_consume_indexes: samples where all required fields are produced
-            # (production status is ready) and not yet consumed
-            ready_for_consume_indexes = self.scan_data_status(partition_id, data_fields, task_name)
-
-            if len(ready_for_consume_indexes) < batch_size:
-                # Return cached result if available
-                if not self.sampler.has_cached_result(partition_id, task_name, sampling_config):
-                    logger.debug(
-                        f"[{self.controller_id}]: Insufficient data for task {task_name}. Required: {batch_size} "
-                        f"samples with fields {data_fields} in partition {partition_id}, but only have "
-                        f"{len(ready_for_consume_indexes)} samples meeting the criteria. "
-                    )
-                    return BatchMeta.empty()
-
-            batch_global_indexes, consumed_indexes = self.sampler(
-                ready_for_consume_indexes,
-                batch_size,
-                partition=self._get_partition(partition_id),
-                **(sampling_config or {}),
-                **kwargs,
-            )
-
-            # Check if we got valid results from the sampler.
-            # Some samplers (e.g. SeqlenBalancedSampler) may return variable-size
-            # batches per DP rank, so we only check for empty results.
-            if len(batch_global_indexes) == 0:
-                logger.debug(
-                    f"Sampler returned no samples. Please check the sampler logic. "
-                    f"Expected: {batch_size}, before sampling: {len(ready_for_consume_indexes)}, "
-                    f"after sampling: {len(batch_global_indexes)}"
-                )
-
+            sampling_config = sampling_config or {}
+            partition = self._get_partition(partition_id)
+            if partition is None:
                 return BatchMeta.empty()
+            ready_indexes = self.scan_data_status(partition_id, data_fields, task_name)
+            if batch_size is not None:
+                if len(ready_indexes) < batch_size and not self.sampler.has_cached_result(
+                    partition_id, task_name, sampling_config
+                ):
+                    return BatchMeta.empty()
+                batch_global_indexes, consumed_indexes = self.sampler(
+                    ready_indexes, batch_size, partition=partition, **sampling_config, **kwargs
+                )
+                if not batch_global_indexes:
+                    return BatchMeta.empty()
+            else:
+                sampling_config = {"partition_id": partition_id, "task_name": task_name, **sampling_config}
+                batch_global_indexes, consumed_indexes = self.sampler(
+                    ready_indexes,
+                    0,
+                    partition=partition,
+                    token_budget=token_budget,
+                    production_done=partition.are_unconsumed_fields_ready(task_name, data_fields),
+                    **sampling_config,
+                    **kwargs,
+                )
+                if not batch_global_indexes:
+                    return self._empty_stream_batch(partition, task_name, sampling_config)
 
-            # Mark samples as consumed if in fetch mode
             if consumed_indexes:
-                partition = self.partitions[partition_id]
                 partition.mark_consumed(task_name, consumed_indexes)
 
         elif mode == "force_fetch":
@@ -1503,7 +1719,36 @@ class TransferQueueController:
         # Package into metadata
         metadata = self.generate_batch_meta(partition_id, batch_global_indexes, data_fields, mode)
 
+        # Attach the window's GLOBAL dispatched count (sum across all dps) so the
+        # streaming consumer can log window progress as (global_consumed / quota)
+        # without a cross-DP all_reduce. Token-budget / per-window path only.
+        w_id = (sampling_config or {}).get("rollout_mini_index")
+        window_dispatched = getattr(self.sampler, "window_dispatched", None)
+        if w_id is not None and window_dispatched is not None:
+            metadata.set_extra_info("window_dispatched", window_dispatched(partition_id, task_name, w_id))
+
         return metadata
+
+    def _empty_stream_batch(
+        self, partition: DataPartitionStatus, task_name: str, sampling_config: dict[str, Any]
+    ) -> BatchMeta:
+        """Report dummy rounds and drain without waiting on the controller RPC thread."""
+        partition_id = partition.partition_id
+        is_dummy_round = getattr(self.sampler, "is_dummy_round", None)
+        if is_dummy_round is not None and is_dummy_round(
+            partition_id, task_name, sampling_config.get("dp_rank"), sampling_config.get("batch_index")
+        ):
+            return BatchMeta.empty({"dummy_round": True})
+
+        window_id = sampling_config.get("rollout_mini_index")
+        quota = sampling_config.get("window_quota")
+        if partition.is_stream_drained(task_name) or (
+            window_id is not None
+            and quota is not None
+            and self.check_window_drained(partition_id, task_name, window_id, quota)
+        ):
+            return BatchMeta.empty({"stream_end": True})
+        return BatchMeta.empty()
 
     def scan_data_status(
         self,
@@ -2466,6 +2711,9 @@ class TransferQueueController:
             ZMQRequestType.GET_CONSUMPTION: self._handle_get_consumption_request,
             ZMQRequestType.RESET_CONSUMPTION: self._handle_reset_consumption_request,
             ZMQRequestType.GET_PRODUCTION: self._handle_get_production_request,
+            ZMQRequestType.CHECK_STREAM_DRAINED: self._handle_check_stream_drained_request,
+            ZMQRequestType.CHECK_WINDOW_DRAINED: self._handle_check_window_drained_request,
+            ZMQRequestType.CHECK_PRODUCTION_COMPLETED: self._handle_check_production_completed_request,
             ZMQRequestType.GET_LIST_PARTITIONS: self._handle_get_list_partitions_request,
             ZMQRequestType.KV_RETRIEVE_META: self._handle_kv_retrieve_meta_request,
             ZMQRequestType.KV_RETRIEVE_KEYS: self._handle_kv_retrieve_keys_request,
@@ -2514,11 +2762,13 @@ class TransferQueueController:
         params = request_msg.body
         metadata = self.get_metadata(
             data_fields=params["data_fields"],
-            batch_size=params["batch_size"],
+            batch_size=params.get("batch_size"),
             partition_id=params["partition_id"],
             mode=params.get("mode", "fetch"),
             task_name=params.get("task_name"),
             sampling_config=params.get("sampling_config", {}),
+            token_budget=params.get("token_budget"),
+            is_last=params.get("is_last", False),
         )
         return self._make_response(request_msg, ZMQRequestType.GET_META_RESPONSE, {"metadata": metadata})
 
@@ -2535,6 +2785,7 @@ class TransferQueueController:
             field_schema=params.get("field_schema", {}),
             custom_backend_meta=params.get("custom_backend_meta", {}),
             ready=params.get("ready", True),
+            user_custom_meta=params.get("user_custom_meta"),
         ):
             raise RuntimeError(f"Failed to record data for partition {partition_id!r}; see the controller log")
         if self._metrics is not None:
@@ -2542,6 +2793,24 @@ class TransferQueueController:
         logger.debug(f"[{self.controller_id}]: Updated production status for partition {partition_id}")
 
         return self._make_response(request_msg, ZMQRequestType.NOTIFY_DATA_UPDATE_ACK, {"success": True})
+
+    def _handle_check_stream_drained_request(self, request_msg: ZMQMessage) -> ZMQMessage:
+        params = request_msg.body
+        drained = self.check_stream_drained(params["partition_id"], params["task_name"])
+        return self._make_response(request_msg, ZMQRequestType.CHECK_STREAM_DRAINED_RESPONSE, {"drained": drained})
+
+    def _handle_check_window_drained_request(self, request_msg: ZMQMessage) -> ZMQMessage:
+        params = request_msg.body
+        drained = self.check_window_drained(
+            params["partition_id"], params["task_name"], params["window_id"], params.get("window_quota")
+        )
+        return self._make_response(request_msg, ZMQRequestType.CHECK_WINDOW_DRAINED_RESPONSE, {"drained": drained})
+
+    def _handle_check_production_completed_request(self, request_msg: ZMQMessage) -> ZMQMessage:
+        completed = self.check_production_completed(request_msg.body["partition_id"])
+        return self._make_response(
+            request_msg, ZMQRequestType.CHECK_PRODUCTION_COMPLETED_RESPONSE, {"completed": completed}
+        )
 
     def _handle_get_partition_meta_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         partition_id = request_msg.body["partition_id"]
@@ -2769,6 +3038,10 @@ class TransferQueueController:
     def get_zmq_server_info(self) -> ZMQServerInfo:
         """Get ZMQ server connection information."""
         return self.zmq_server_info
+
+    def get_node_id(self) -> str:
+        """Return the Ray node holding this controller's CPU allocation."""
+        return ray.get_runtime_context().get_node_id()
 
     def store_config(self, conf: DictConfig) -> None:
         """Store the global config of TransferQueue."""

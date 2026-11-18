@@ -31,6 +31,8 @@ class MooncakeStorageManager(KVStorageManager):
     pybind bindings.
     """
 
+    _require_production_ack = True
+
     def __init__(
         self,
         controller_info: ZMQServerInfo,

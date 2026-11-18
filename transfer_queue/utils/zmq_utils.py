@@ -49,6 +49,7 @@ STORAGE_CLIENT_IDENTITY_PREFIXES = (
 
 # Cap for every pool; see ZMQSocketPool for what it bounds. Small because it multiplies by
 # peer count, and one socket per peer already avoids the repeated handshake.
+TQ_REQUEST_TIMEOUT_S = float(os.environ.get("TQ_REQUEST_TIMEOUT_S", "30"))
 TQ_SOCKET_POOL_SIZE = int(os.environ.get("TQ_SOCKET_POOL_SIZE", 4))
 
 bytestr: TypeAlias = bytes | bytearray | memoryview
@@ -102,6 +103,25 @@ class ZMQRequestType(ExplicitEnum):
     CONSUMPTION_RESPONSE = "CONSUMPTION_RESPONSE"
     RESET_CONSUMPTION = "RESET_CONSUMPTION"
     RESET_CONSUMPTION_RESPONSE = "RESET_CONSUMPTION_RESPONSE"
+
+    # CHECK_STREAM_DRAINED (streaming end-of-stream: production_completed AND
+    # all actually-inserted samples consumed by the task)
+    CHECK_STREAM_DRAINED = "CHECK_STREAM_DRAINED"
+    CHECK_STREAM_DRAINED_RESPONSE = "CHECK_STREAM_DRAINED_RESPONSE"
+
+    # CHECK_WINDOW_DRAINED (per-window streaming end-of-stream: the sampler has
+    # globally dispatched window_quota samples for this rollout-mini window id,
+    # OR the whole partition is drained — the latter covers an under-produced
+    # final window. Lets multi-mini consumers finish one optimizer-step window
+    # without a per-DP sample-count target.)
+    CHECK_WINDOW_DRAINED = "CHECK_WINDOW_DRAINED"
+    CHECK_WINDOW_DRAINED_RESPONSE = "CHECK_WINDOW_DRAINED_RESPONSE"
+
+    # CHECK_PRODUCTION_COMPLETED (producer-side only: the partition's producer has
+    # declared the final batch via is_last AND its data is ready — independent of
+    # any consumption. Used as the weight-update / training-admission gate.)
+    CHECK_PRODUCTION_COMPLETED = "CHECK_PRODUCTION_COMPLETED"
+    CHECK_PRODUCTION_COMPLETED_RESPONSE = "CHECK_PRODUCTION_COMPLETED_RESPONSE"
 
     # GET_PRODUCTION
     GET_PRODUCTION = "GET_PRODUCTION"
@@ -447,7 +467,7 @@ class ZMQSocketPool:
         owner_id: str,
         socket_name: str,
         *,
-        timeout: int | None = None,
+        timeout: float | None = None,
         maxsize: int | None = None,
     ):
         """
@@ -473,6 +493,8 @@ class ZMQSocketPool:
         self._ctx = ctx
         self._owner_id = owner_id
         self._socket_name = socket_name
+        if timeout is not None and not timeout > 0:
+            raise ValueError("ZMQ socket timeout must be positive")
         self._timeout = timeout
         self._maxsize = maxsize
         # Keyed by lease owner (see _lease_owner), then by address rather than peer id: a peer
@@ -593,8 +615,9 @@ class ZMQSocketPool:
         sock = create_zmq_socket(self._ctx, zmq.DEALER, peer.ip, identity=identity)
         try:
             if self._timeout is not None:
-                sock.setsockopt(zmq.RCVTIMEO, self._timeout * 1000)
-                sock.setsockopt(zmq.SNDTIMEO, self._timeout * 1000)
+                timeout_ms = max(1, int(self._timeout * 1000))
+                sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
+                sock.setsockopt(zmq.SNDTIMEO, timeout_ms)
             sock.connect(address)
         except BaseException:
             # Nothing owns the socket until it is handed to a lease, so close it here or it

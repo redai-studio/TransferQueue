@@ -31,6 +31,7 @@ from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleSt
 from transfer_queue.utils.common import limit_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.zmq_utils import (
+    TQ_REQUEST_TIMEOUT_S,
     TQ_SOCKET_POOL_SIZE,
     ZMQMessage,
     ZMQRequestType,
@@ -52,12 +53,22 @@ TQ_CLIENT_ZMQ_MAX_SOCKETS = os.environ.get("TQ_CLIENT_ZMQ_MAX_SOCKETS") or None
 DEFAULT_CLIENT_ZMQ_MAX_SOCKETS = 8192
 # A DEALER drops a reply it can no longer route, so without a bound a lost response blocks
 # the caller forever. Generous: a busy controller is normal, an unanswered request is not.
-TQ_CONTROLLER_SEND_RECV_TIMEOUT = int(os.environ.get("TQ_CONTROLLER_SEND_RECV_TIMEOUT", 200))  # seconds
+TQ_CONTROLLER_SEND_RECV_TIMEOUT = float(os.environ.get("TQ_CONTROLLER_SEND_RECV_TIMEOUT", str(TQ_REQUEST_TIMEOUT_S)))
+
+# Controller checkpoint save/load may serialize a large in-memory state, so it
+# gets a generous timeout instead of the pool's default (``TQ_REQUEST_TIMEOUT_S``).
+TQ_CONTROLLER_CHECKPOINT_TIMEOUT_S = int(os.environ.get("TQ_CONTROLLER_CHECKPOINT_TIMEOUT_S", 600))
 
 # Pre-bound decorator for controller socket operations.
 with_controller_socket = with_zmq_socket(
     get_peer=lambda self, target: self._controller,
     get_pool=lambda self: self.controller_rpc_pool,
+)
+
+# Like ``with_controller_socket`` but with a longer timeout for slow checkpoint RPCs.
+with_controller_checkpoint_socket = with_zmq_socket(
+    get_peer=lambda self, target: self._controller,
+    get_pool=lambda self: self.controller_checkpoint_pool,
 )
 
 
@@ -164,6 +175,13 @@ class AsyncTransferQueueClient:
             timeout=TQ_CONTROLLER_SEND_RECV_TIMEOUT,
         )
 
+        self.controller_checkpoint_pool = ZMQSocketPool(
+            self.zmq_context,
+            client_id,
+            "request_handle_socket",
+            timeout=TQ_CONTROLLER_CHECKPOINT_TIMEOUT_S,
+        )
+
         # Backstop for a client that is never closed, so the context and its I/O threads do
         # not leak for the process lifetime. finalize() (not __del__) also runs at
         # interpreter exit; close() detaches it. See _release_zmq_context().
@@ -243,11 +261,13 @@ class AsyncTransferQueueClient:
     async def async_get_meta(
         self,
         data_fields: list[str],
-        batch_size: int,
-        partition_id: str,
+        batch_size: int | None = None,
+        partition_id: str = "",
         mode: str = "fetch",
         task_name: str | None = None,
         sampling_config: dict[str, Any] | None = None,
+        token_budget: int | None = None,
+        is_last: bool = False,
         socket: zmq.asyncio.Socket | None = None,
     ) -> BatchMeta:
         """Asynchronously fetch data metadata from the controller via ZMQ.
@@ -262,6 +282,8 @@ class AsyncTransferQueueClient:
                 - 'insert': Internal usage - should not be used by users
             task_name: Optional task name associated with the request
             sampling_config: Optional sampling configuration for custom samplers.
+            is_last: In insert mode, mark this as the final batch of the partition so
+                the controller can detect end-of-stream without a preset total count.
             socket: ZMQ async socket for message transmission (injected by decorator)
 
         Returns:
@@ -312,6 +334,11 @@ class AsyncTransferQueueClient:
                 "mode": mode,
                 "task_name": task_name,
                 "sampling_config": sampling_config,
+                "token_budget": token_budget,
+                # is_last: producer marks the final insert batch of a partition so
+                # the controller can flag end-of-stream without a preset total. Only
+                # meaningful in mode="insert".
+                "is_last": is_last,
             },
         )
         return response_msg.body["metadata"]
@@ -384,6 +411,8 @@ class AsyncTransferQueueClient:
         metadata: BatchMeta | None = None,
         partition_id: str | None = None,
         data_parser: Callable[[Any], Any] | None = None,
+        custom_meta: list[dict[str, Any]] | None = None,
+        is_last: bool = False,
     ) -> BatchMeta:
         """Asynchronously write data to storage units based on metadata.
 
@@ -392,6 +421,13 @@ class AsyncTransferQueueClient:
 
         During put, the custom_meta in metadata will update the corresponding custom_meta in
         TransferQueue Controller.
+
+        If ``custom_meta`` is provided (a per-sample list aligned with ``data`` rows),
+        it is attached to the metadata BEFORE the data is written, so it rides the same
+        readiness notification and lands atomically with the samples becoming consumable.
+        This avoids a separate ``async_set_custom_meta`` round-trip and the associated
+        race where a streaming consumer fetches a ready sample before its custom_meta
+        has been set.
 
         Note:
             When using multiple workers for distributed execution, there may be data
@@ -412,6 +448,9 @@ class AsyncTransferQueueClient:
                          The number of elements per column must also remain unchanged.
                          Do not change the inner order of values within each column.
                          Only supported by SimpleStorage.
+            is_last: Mark this as the final insert batch of the partition (streaming
+                end-of-stream). Only honored on the insert path (metadata is None);
+                ignored with a warning when explicit metadata is provided.
 
         Warning:
             The fields written are ``data.keys()``; ``metadata.field_names`` does not restrict
@@ -492,7 +531,13 @@ class AsyncTransferQueueClient:
                 batch_size=data.batch_size[0],
                 partition_id=partition_id,
                 mode="insert",
+                is_last=is_last,
             )
+        elif is_last:
+            # is_last only applies to the insert path (auto-generated metadata).
+            # A backfill put with explicit metadata writes into existing samples
+            # and must not announce end-of-stream.
+            logger.warning(f"[{self.client_id}]: is_last=True ignored on put with explicit metadata.")
 
         if not metadata or metadata.size == 0:
             raise ValueError("metadata cannot be none or empty")
@@ -511,12 +556,20 @@ class AsyncTransferQueueClient:
         if public_rows and not inserted:
             await self._check_public_write(public_rows)
 
+        # Attach inline custom_meta before the write so it rides put_data's readiness
+        # notification and lands atomically with the samples becoming consumable.
+        if custom_meta is not None:
+            metadata.update_custom_meta(custom_meta)
+
         with limit_pytorch_auto_parallel_threads(
             target_num_threads=TQ_NUM_THREADS, info=f"[{self.client_id}] async_put"
         ):
             await self.storage_manager.put_data(data, metadata, data_parser=data_parser)
 
-        await self.async_set_custom_meta(metadata)
+        # Inline custom_meta is already delivered atomically via put_data → notify;
+        # only fall back to the separate RPC when it was set out-of-band on metadata.
+        if custom_meta is None:
+            await self.async_set_custom_meta(metadata)
 
         logger.debug(
             f"[{self.client_id}]: partition {partition_id} put {metadata.size} samples to storage units successfully."
@@ -828,6 +881,152 @@ class AsyncTransferQueueClient:
             return global_index, consumption_status
         except Exception as e:
             raise RuntimeError(f"[{self.client_id}]: Error in get_consumption_status: {str(e)}") from e
+
+    @with_controller_socket
+    async def async_check_stream_drained(
+        self,
+        task_name: str,
+        partition_id: str,
+        socket: zmq.asyncio.Socket | None = None,
+    ) -> bool:
+        """Streaming end-of-stream test (no preset global batch).
+
+        Returns True iff the producer announced completion for the partition AND
+        every actually-inserted sample has been consumed by ``task_name``. Use this
+        instead of :meth:`async_check_consumption_status` on the dynamic-batch
+        streaming path, where a tensor-wide ``.all()`` check is unreliable
+        (unactivated pre-allocated rows never reach 1).
+
+        Args:
+            task_name: Name of the task to check consumption for
+            partition_id: Partition id to check
+            socket: ZMQ async socket for message transmission (injected by decorator)
+
+        Returns:
+            bool: True if the partition is fully produced and fully consumed.
+        """
+        assert socket is not None
+        request_msg = ZMQMessage.create(
+            request_type=ZMQRequestType.CHECK_STREAM_DRAINED,  # type: ignore[arg-type]
+            sender_id=self.client_id,
+            receiver_id=self._controller.id,
+            body={
+                "partition_id": partition_id,
+                "task_name": task_name,
+            },
+        )
+
+        try:
+            await socket.send_multipart(request_msg.serialize())
+            response_serialized = await socket.recv_multipart(copy=False)
+            response_msg = ZMQMessage.deserialize(response_serialized)
+
+            if response_msg.request_type == ZMQRequestType.CHECK_STREAM_DRAINED_RESPONSE:
+                return bool(response_msg.body.get("drained", False))
+            raise RuntimeError(
+                f"[{self.client_id}]: Failed to check stream drained from controller {self._controller.id}: "
+                f"{response_msg.body.get('message', 'Unknown error')}"
+            )
+        except Exception as e:
+            raise RuntimeError(f"[{self.client_id}]: Error in check_stream_drained: {str(e)}") from e
+
+    @with_controller_socket
+    async def async_check_window_drained(
+        self,
+        task_name: str,
+        partition_id: str,
+        window_id: int,
+        window_quota: int | None = None,
+        socket: zmq.asyncio.Socket | None = None,
+    ) -> bool:
+        """Per-window streaming end-of-stream test (multi-mini).
+
+        Returns True iff the sampler has globally dispatched ``window_quota``
+        samples for ``window_id`` (a rollout-mini window), OR the whole partition
+        is drained (under-produced final window). Lets a multi-mini consumer
+        finish one optimizer-step window without a per-DP sample-count target.
+
+        Args:
+            task_name: Name of the task to check consumption for
+            partition_id: Partition id to check
+            window_id: Rollout-mini window id (``rollout_mini_index``)
+            window_quota: Global per-window sample count (``mini_global_samples``)
+            socket: ZMQ async socket for message transmission (injected by decorator)
+
+        Returns:
+            bool: True if this window is drained.
+        """
+        assert socket is not None
+        request_msg = ZMQMessage.create(
+            request_type=ZMQRequestType.CHECK_WINDOW_DRAINED,  # type: ignore[arg-type]
+            sender_id=self.client_id,
+            receiver_id=self._controller.id,
+            body={
+                "partition_id": partition_id,
+                "task_name": task_name,
+                "window_id": window_id,
+                "window_quota": window_quota,
+            },
+        )
+
+        try:
+            await socket.send_multipart(request_msg.serialize())
+            response_serialized = await socket.recv_multipart(copy=False)
+            response_msg = ZMQMessage.deserialize(response_serialized)
+
+            if response_msg.request_type == ZMQRequestType.CHECK_WINDOW_DRAINED_RESPONSE:
+                return bool(response_msg.body.get("drained", False))
+            raise RuntimeError(
+                f"[{self.client_id}]: Failed to check window drained from controller {self._controller.id}: "
+                f"{response_msg.body.get('message', 'Unknown error')}"
+            )
+        except Exception as e:
+            raise RuntimeError(f"[{self.client_id}]: Error in check_window_drained: {str(e)}") from e
+
+    @with_controller_socket
+    async def async_check_production_completed(
+        self,
+        partition_id: str,
+        socket: zmq.asyncio.Socket | None = None,
+    ) -> bool:
+        """Producer-side completion test (no preset global batch, no consumption).
+
+        Returns True iff the partition's producer has declared the final batch via
+        ``is_last`` AND its data is ready. Use this instead of
+        :meth:`async_check_production_status` (a tensor-wide ``.all()`` that relied
+        on pre-allocating the partition to ``global_batch_size``) as the
+        weight-update / training-admission gate on the dynamic-batch path.
+
+        Args:
+            partition_id: Partition id to check
+            socket: ZMQ async socket for message transmission (injected by decorator)
+
+        Returns:
+            bool: True if the partition's production is complete.
+        """
+        assert socket is not None
+        request_msg = ZMQMessage.create(
+            request_type=ZMQRequestType.CHECK_PRODUCTION_COMPLETED,  # type: ignore[arg-type]
+            sender_id=self.client_id,
+            receiver_id=self._controller.id,
+            body={
+                "partition_id": partition_id,
+            },
+        )
+
+        try:
+            await socket.send_multipart(request_msg.serialize())
+            response_serialized = await socket.recv_multipart(copy=False)
+            response_msg = ZMQMessage.deserialize(response_serialized)
+
+            if response_msg.request_type == ZMQRequestType.CHECK_PRODUCTION_COMPLETED_RESPONSE:
+                return bool(response_msg.body.get("completed", False))
+            raise RuntimeError(
+                f"[{self.client_id}]: Failed to check production completed from controller "
+                f"{self._controller.id}: {response_msg.body.get('message', 'Unknown error')}"
+            )
+        except Exception as e:
+            raise RuntimeError(f"[{self.client_id}]: Error in check_production_completed: {str(e)}") from e
 
     @with_controller_socket
     async def async_get_production_status(
@@ -1379,6 +1578,7 @@ class AsyncTransferQueueClient:
         try:
             # Close pooled sockets before the context that owns them.
             self.controller_rpc_pool.close()
+            self.controller_checkpoint_pool.close()
             if hasattr(self, "zmq_context") and self.zmq_context is not None:
                 self.zmq_context.destroy(linger=0)
         except Exception as e:
@@ -1482,7 +1682,7 @@ class AsyncTransferQueueClient:
         return bytes_read
 
     # ==================== Checkpoint API ====================
-    @with_controller_socket
+    @with_controller_checkpoint_socket
     async def async_save_controller_checkpoint(
         self,
         path: str,
@@ -1512,7 +1712,7 @@ class AsyncTransferQueueClient:
         except Exception as e:
             raise RuntimeError(f"[{self.client_id}]: Error in save_controller_checkpoint: {str(e)}") from e
 
-    @with_controller_socket
+    @with_controller_checkpoint_socket
     async def async_load_controller_checkpoint(
         self,
         path: str,
@@ -1659,6 +1859,9 @@ class TransferQueueClient(AsyncTransferQueueClient):
         self._get_consumption_status = _make_sync(self.async_get_consumption_status)
         self._get_production_status = _make_sync(self.async_get_production_status)
         self._check_consumption_status = _make_sync(self.async_check_consumption_status)
+        self._check_stream_drained = _make_sync(self.async_check_stream_drained)
+        self._check_window_drained = _make_sync(self.async_check_window_drained)
+        self._check_production_completed = _make_sync(self.async_check_production_completed)
         self._check_production_status = _make_sync(self.async_check_production_status)
         self._get_partition_list = _make_sync(self.async_get_partition_list)
         self._set_custom_meta = _make_sync(self.async_set_custom_meta)
@@ -1683,11 +1886,12 @@ class TransferQueueClient(AsyncTransferQueueClient):
     def get_meta(
         self,
         data_fields: list[str],
-        batch_size: int,
-        partition_id: str,
+        batch_size: int | None = None,
+        partition_id: str = "",
         mode: str = "fetch",
         task_name: str | None = None,
         sampling_config: dict[str, Any] | None = None,
+        token_budget: int | None = None,
     ) -> BatchMeta:
         """Synchronously fetch data metadata from the controller via ZMQ.
 
@@ -1746,6 +1950,7 @@ class TransferQueueClient(AsyncTransferQueueClient):
             mode=mode,
             task_name=task_name,
             sampling_config=sampling_config,
+            token_budget=token_budget,
         )
 
     def set_custom_meta(self, metadata: BatchMeta) -> None:
@@ -1778,6 +1983,7 @@ class TransferQueueClient(AsyncTransferQueueClient):
         metadata: BatchMeta | None = None,
         partition_id: str | None = None,
         data_parser: Callable[[Any], Any] | None = None,
+        is_last: bool = False,
     ) -> BatchMeta:
         """Synchronously write data to storage units based on metadata.
 
@@ -1806,6 +2012,8 @@ class TransferQueueClient(AsyncTransferQueueClient):
                          The number of elements per column must also remain unchanged.
                          Do not change the inner order of values within each column.
                          Only supported by SimpleStorage.
+            is_last: Mark this as the final insert batch of the partition (streaming
+                end-of-stream). Only honored on the insert path (metadata is None).
 
         Warning:
             The fields written are ``data.keys()``; ``metadata.field_names`` does not restrict
@@ -1858,7 +2066,9 @@ class TransferQueueClient(AsyncTransferQueueClient):
             >>> # This will create metadata in "insert" mode internally.
             >>> metadata = client.put(data=prompts_repeated_batch, partition_id=current_partition_id)
         """
-        return self._put(data=data, metadata=metadata, partition_id=partition_id, data_parser=data_parser)
+        return self._put(
+            data=data, metadata=metadata, partition_id=partition_id, data_parser=data_parser, is_last=is_last
+        )
 
     def update(
         self,
@@ -2007,6 +2217,62 @@ class TransferQueueClient(AsyncTransferQueueClient):
             >>> print(f"All samples consumed: {is_consumed}")
         """
         return self._check_consumption_status(task_name=task_name, partition_id=partition_id)
+
+    def check_stream_drained(self, task_name: str, partition_id: str) -> bool:
+        """Synchronously check streaming end-of-stream for a (partition, task).
+
+        Returns True iff the producer announced completion AND every actually-
+        inserted sample has been consumed by ``task_name``. Preferred over
+        :meth:`check_consumption_status` on the dynamic-batch streaming path.
+
+        Args:
+            task_name: Name of the task to check consumption for
+            partition_id: Partition id to check
+
+        Returns:
+            bool: True if the partition is fully produced and fully consumed.
+        """
+        return self._check_stream_drained(task_name=task_name, partition_id=partition_id)
+
+    def check_window_drained(
+        self, task_name: str, partition_id: str, window_id: int, window_quota: int | None = None
+    ) -> bool:
+        """Synchronously check per-window streaming end-of-stream (multi-mini).
+
+        Returns True iff the sampler has globally dispatched ``window_quota``
+        samples for ``window_id``, OR the whole partition is drained (under-
+        produced final window).
+
+        Args:
+            task_name: Name of the task to check consumption for
+            partition_id: Partition id to check
+            window_id: Rollout-mini window id (``rollout_mini_index``)
+            window_quota: Global per-window sample count (``mini_global_samples``)
+
+        Returns:
+            bool: True if this window is drained.
+        """
+        return self._check_window_drained(
+            task_name=task_name,
+            partition_id=partition_id,
+            window_id=window_id,
+            window_quota=window_quota,
+        )
+
+    def check_production_completed(self, partition_id: str) -> bool:
+        """Synchronously check producer-side completion for a partition.
+
+        Returns True iff the producer declared the final batch via ``is_last`` AND
+        its data is ready. Preferred over :meth:`check_production_status` as the
+        weight-update / training-admission gate on the dynamic-batch path.
+
+        Args:
+            partition_id: Partition id to check
+
+        Returns:
+            bool: True if the partition's production is complete.
+        """
+        return self._check_production_completed(partition_id=partition_id)
 
     def check_production_status(self, data_fields: list[str], partition_id: str) -> bool:
         """Synchronously check if all samples for a partition are ready (produced) for consumption.

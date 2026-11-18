@@ -35,6 +35,7 @@ import subprocess
 import time
 import warnings
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from importlib import resources
 from pathlib import Path
 from typing import Any, Callable
@@ -43,6 +44,7 @@ from uuid import uuid4
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf, open_dict
+from ray.exceptions import ActorUnschedulableError, RayActorError
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorStack
 
@@ -55,7 +57,7 @@ from transfer_queue.sampler import *  # noqa: F401
 from transfer_queue.sampler import BaseSampler
 from transfer_queue.storage.bootstrap import StorageBootstrapProvider
 from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
-from transfer_queue.utils.common import ray_namespace
+from transfer_queue.utils.common import get_node_round_robin_scheduling_strategies, ray_namespace
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.yuanrong_utils import cleanup_yuanrong_resources
 from transfer_queue.utils.zmq_utils import process_zmq_server_info
@@ -96,7 +98,9 @@ def _maybe_create_tq_client(conf: DictConfig | None = None) -> TransferQueueClie
     return _TQ_CLIENT
 
 
-def _maybe_create_tq_storage(conf: DictConfig) -> DictConfig:
+def _maybe_create_tq_storage(
+    conf: DictConfig, reserved_cpus: dict[str, float] | None = None, rollback: ExitStack | None = None
+) -> DictConfig:
     global _TQ_STORAGE
 
     if _TQ_STORAGE is None:
@@ -104,7 +108,10 @@ def _maybe_create_tq_storage(conf: DictConfig) -> DictConfig:
         backend_name = conf.backend.storage_backend
         provider_fn = StorageBootstrapProvider.get_provider(backend_name)
         if provider_fn is not None:
-            backend_resources = provider_fn(conf)
+            if backend_name == "SimpleStorage" and rollback is not None:
+                backend_resources = provider_fn(conf, reserved_cpus=reserved_cpus, rollback=rollback)
+            else:
+                backend_resources = provider_fn(conf)
             if backend_resources is not None:
                 _TQ_STORAGE[backend_name] = backend_resources
             else:
@@ -135,7 +142,13 @@ def _init_from_existing() -> bool:
 
     conf = None
     while conf is None:
-        conf = ray.get(_TQ_CONTROLLER.get_config.remote())
+        try:
+            conf = ray.get(_TQ_CONTROLLER.get_config.remote())
+        except (ActorUnschedulableError, RayActorError):
+            # An initializer may have rolled back this unpublished controller.
+            # Fail this call, but let an explicit retry discover a replacement.
+            _TQ_CONTROLLER = None
+            raise
         if conf is not None:
             _maybe_create_tq_client(conf)
 
@@ -178,6 +191,7 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
         >>> metadata = tq.get_meta(...)
         >>> data = tq.get_data(metadata)
     """
+    global _TQ_CONTROLLER, _TQ_STORAGE, _TQ_IS_OWNER
     controller_conf = conf.get("controller") if conf is not None else None
     has_legacy_polling_mode = controller_conf is not None and "polling_mode" in controller_conf.keys()
     if has_legacy_polling_mode:
@@ -220,25 +234,69 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
         raise ValueError(f"Could not find sampler {final_conf.controller.sampler}") from None
     lock_settings = _lock_settings()
 
+    # Reject invalid storage affinity before publishing a named controller whose
+    # config other ranks would wait for. Bootstrap rechecks the current layout
+    # after the controller starts, accounting for its actual CPU placement.
+    storage_resource = None
+    if final_conf.backend.storage_backend == "SimpleStorage":
+        storage_conf = final_conf.backend.SimpleStorage
+        storage_resource = storage_conf.get("required_node_resource", None)
+        if storage_resource is not None:
+            get_node_round_robin_scheduling_strategies(
+                storage_conf.num_data_storage_units, required_node_resource=storage_resource
+            )
+
+    controller_options: dict[str, Any] = {
+        "name": "TransferQueueController",
+        "namespace": ray_namespace(),
+    }
+    required_node_resource = final_conf.controller.get("required_node_resource", None)
+    if required_node_resource is not None:
+        strategy = get_node_round_robin_scheduling_strategies(1, required_node_resource=required_node_resource)[0]
+        controller_options["scheduling_strategy"] = strategy
+        logger.info(
+            f"Applying node affinity: actor={controller_options['name']} "
+            f"required_node_resource={required_node_resource} node_id={strategy.node_id} "
+            f"soft={str(strategy.soft).lower()}"
+        )
+
     try:
-        global _TQ_CONTROLLER, _TQ_IS_OWNER
-        _TQ_CONTROLLER = TransferQueueController.options(  # type: ignore[attr-defined]
-            name="TransferQueueController", namespace=ray_namespace()
-        ).remote(sampler=sampler)
-        _TQ_IS_OWNER = True
+        _TQ_CONTROLLER = TransferQueueController.options(**controller_options).remote(  # type: ignore[attr-defined]
+            sampler=sampler
+        )
         logger.info("TransferQueueController has been created.")
-        _start_lock_managers(lock_settings)
     except ValueError:
         logger.info("Some other rank has initialized TransferQueueController. Try to connect to existing controller.")
         _init_from_existing()
         return final_conf
 
-    controller_zmq_info = process_zmq_server_info(_TQ_CONTROLLER)
-    final_conf.controller.zmq_info = controller_zmq_info
+    affinity_enabled = required_node_resource is not None or storage_resource is not None
+    previous_storage = _TQ_STORAGE
+    # Register only objects created by this attempt. Reuse/racing-creator paths
+    # returned above; callbacks are discarded once the config is published.
+    with ExitStack() as rollback:
+        if affinity_enabled:
+            rollback.callback(ray.kill, _TQ_CONTROLLER, no_restart=True)
+        try:
+            final_conf.controller.zmq_info = process_zmq_server_info(_TQ_CONTROLLER)
+            if affinity_enabled:
+                reserved_cpus = None
+                if storage_resource is not None:
+                    controller_node_id = ray.get(_TQ_CONTROLLER.get_node_id.remote())
+                    reserved_cpus = {controller_node_id: 1.0}
+                final_conf = _maybe_create_tq_storage(final_conf, reserved_cpus=reserved_cpus, rollback=rollback)
+            else:
+                final_conf = _maybe_create_tq_storage(final_conf)
+            ray.get(_TQ_CONTROLLER.store_config.remote(final_conf))
+        except Exception:
+            if affinity_enabled:
+                _TQ_CONTROLLER = None
+                _TQ_STORAGE = previous_storage
+            raise
+        rollback.pop_all()
 
-    final_conf = _maybe_create_tq_storage(final_conf)
-
-    ray.get(_TQ_CONTROLLER.store_config.remote(final_conf))
+    _TQ_IS_OWNER = True
+    _start_lock_managers(lock_settings)
     logger.info(f"TransferQueue config: {final_conf}")
 
     # start Prometheus metrics exporter if enabled

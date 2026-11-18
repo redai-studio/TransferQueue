@@ -67,7 +67,11 @@ from .sampler.grpo_group_n_sampler import GRPOGroupNSampler
 from .sampler.rank_aware_sampler import RankAwareSampler
 from .sampler.seqlen_balanced_sampler import SeqlenBalancedSampler
 from .sampler.sequential_sampler import SequentialSampler
+from .sampler.streaming_token_budget_sampler import StreamingTokenBudgetSampler
 from .storage import StorageKeyNotFoundError
+
+# Version 1 guards Mooncake batch results and production-status ACKs.
+MOONCAKE_CORRECTNESS_CONTRACT_VERSION = 1
 
 __all__ = (
     [
@@ -133,6 +137,7 @@ __all__ = (
         "BatchMeta",
         "TransferQueueClient",
         "StorageKeyNotFoundError",
+        "MOONCAKE_CORRECTNESS_CONTRACT_VERSION",
     ]
     + [
         # Sampler
@@ -141,6 +146,7 @@ __all__ = (
         "SequentialSampler",
         "RankAwareSampler",
         "SeqlenBalancedSampler",
+        "StreamingTokenBudgetSampler",
     ]
 )
 

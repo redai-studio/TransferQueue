@@ -28,9 +28,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import ExitStack
 from typing import Any
 from uuid import uuid4
 
+import ray
 from omegaconf import DictConfig
 
 from transfer_queue.storage.bootstrap.provider import StorageBootstrapProvider
@@ -45,8 +47,10 @@ DEFAULT_GLIBC_MMAP_THRESHOLD_BYTES = 1024 * 1024
 
 
 @StorageBootstrapProvider.register_provider("SimpleStorage")
-def initialize_simple_storage(conf: DictConfig) -> dict[str, Any]:
-    """Initialize Simple storage with metastore mode."""
+def initialize_simple_storage(
+    conf: DictConfig, reserved_cpus: dict[str, float] | None = None, rollback: ExitStack | None = None
+) -> dict[str, Any]:
+    """Initialize storage, accounting for CPU allocations and tracking owned resources for rollback."""
 
     simple_storage_handles = {}
     simple_storage_config = dict(conf.backend.SimpleStorage)
@@ -63,7 +67,7 @@ def initialize_simple_storage(conf: DictConfig) -> dict[str, Any]:
                 raise ValueError("glibc_mmap_threshold_bytes must be greater than zero or null")
             storage_actor_runtime_env = {"env_vars": {"MALLOC_MMAP_THRESHOLD_": str(mmap_threshold)}}
     scheduling_strategies = get_node_round_robin_scheduling_strategies(
-        num_data_storage_units, required_node_resource=required_node_resource
+        num_data_storage_units, required_node_resource=required_node_resource, reserved_cpus=reserved_cpus
     )
 
     for storage_unit_rank in range(num_data_storage_units):
@@ -71,11 +75,19 @@ def initialize_simple_storage(conf: DictConfig) -> dict[str, Any]:
             "scheduling_strategy": scheduling_strategies[storage_unit_rank],
             "name": f"TransferQueueStorageUnit#{storage_unit_rank}",
         }
+        if required_node_resource is not None:
+            logger.info(
+                f"Applying node affinity: actor={actor_options['name']} "
+                f"required_node_resource={required_node_resource} "
+                f"node_id={scheduling_strategies[storage_unit_rank].node_id} soft=False"
+            )
         if storage_actor_runtime_env is not None:
             actor_options["runtime_env"] = storage_actor_runtime_env
         storage_node = SimpleStorageUnit.options(**actor_options).remote(  # type: ignore[attr-defined]
             config=simple_storage_config
         )
+        if rollback is not None:
+            rollback.callback(ray.kill, storage_node, no_restart=True)
         simple_storage_handles[f"TransferQueueStorageUnit#{storage_unit_rank}"] = storage_node
         logger.info(
             f"TransferQueueStorageUnit#{storage_unit_rank} has been created "

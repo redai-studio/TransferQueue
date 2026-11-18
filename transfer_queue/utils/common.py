@@ -46,44 +46,73 @@ def get_placement_group(num_ray_actors: int, num_cpus_per_actor: int = 1):
 
 
 def get_node_round_robin_scheduling_strategies(
-    num_actors: int, required_node_resource: str | None = None
+    num_actors: int,
+    required_node_resource: str | None = None,
+    *,
+    reserved_cpus: dict[str, float] | None = None,
 ) -> list[NodeAffinitySchedulingStrategy]:
-    """
-    Compute one scheduling strategy per actor that round-robins actors across
-    eligible alive Ray nodes, in order.
+    """Create hard-affinity strategies across nodes providing a resource.
 
-    Unlike a placement group with SPREAD (best-effort) or STRICT_SPREAD (fails when
-    num_actors > num_nodes), this guarantees each node is assigned floor(num_actors /
-    num_nodes) or ceil(num_actors / num_nodes) actors, regardless of how num_actors
-    compares to the number of nodes.
+    Eligible nodes must be alive and advertise a positive capacity for
+    ``required_node_resource``. Actors are assigned to eligible nodes in
+    deterministic round-robin order, skipping nodes whose CPU slots are full.
+    Each actor requires one CPU, as declared by Controller and SimpleStorage.
+    This is a total-capacity check, not a reservation of currently free CPUs.
 
     Args:
-        num_actors (int): Number of Ray actors to schedule.
-        required_node_resource (str | None): Optional Ray custom resource required on eligible nodes.
+        num_actors: Number of Ray actors to schedule.
+        required_node_resource: Ray custom resource required on eligible nodes.
+        reserved_cpus: CPUs already assigned to persistent actors, keyed by node ID.
 
     Returns:
-        list[NodeAffinitySchedulingStrategy]: One scheduling strategy per actor.
-    """
-    nodes = ray.nodes()
-    alive_node_ids = sorted(
-        node["NodeID"]
-        for node in nodes
-        if node.get("Alive", False)
-        and (required_node_resource is None or node.get("Resources", {}).get(required_node_resource, 0) > 0)
-    )
-    if not alive_node_ids:
-        if required_node_resource is not None:
-            raise ValueError(
-                f"No alive Ray nodes provide custom resource {required_node_resource!r}. "
-                "Start eligible nodes with a positive resource capacity or unset "
-                "backend.SimpleStorage.required_node_resource."
-            )
-        raise RuntimeError("No alive Ray nodes found. Is Ray initialized?")
+        One hard node-affinity scheduling strategy per actor.
 
-    return [
-        NodeAffinitySchedulingStrategy(node_id=alive_node_ids[i % len(alive_node_ids)], soft=False)
-        for i in range(num_actors)
-    ]
+    Raises:
+        ValueError: If no eligible nodes exist or CPU capacity is insufficient.
+    """
+    eligible_nodes = sorted(
+        (
+            node
+            for node in ray.nodes()
+            if node.get("Alive", False)
+            and (required_node_resource is None or node.get("Resources", {}).get(required_node_resource, 0) > 0)
+        ),
+        key=lambda node: node["NodeID"],
+    )
+    if not eligible_nodes:
+        if required_node_resource is None:
+            raise RuntimeError("No alive Ray nodes found. Is Ray initialized?")
+        raise ValueError(
+            f"No alive Ray nodes provide custom resource {required_node_resource!r}. "
+            "Start an eligible node with a positive resource capacity or unset "
+            "the corresponding required_node_resource option."
+        )
+
+    if required_node_resource is None and reserved_cpus is None:
+        return [
+            NodeAffinitySchedulingStrategy(node_id=eligible_nodes[i % len(eligible_nodes)]["NodeID"], soft=False)
+            for i in range(num_actors)
+        ]
+
+    reservations = reserved_cpus or {}
+    cpu_slots = {
+        node["NodeID"]: max(0, int(node.get("Resources", {}).get("CPU", 0) - reservations.get(node["NodeID"], 0)))
+        for node in eligible_nodes
+    }
+    if sum(cpu_slots.values()) < num_actors:
+        raise ValueError(
+            f"Insufficient CPU capacity for {num_actors} actors requiring resource {required_node_resource!r}: "
+            f"{sum(cpu_slots.values())} one-CPU slots remain after accounting for existing actors."
+        )
+    strategies: list[NodeAffinitySchedulingStrategy] = []
+    while len(strategies) < num_actors:
+        for node_id, slots in cpu_slots.items():
+            if slots > 0:
+                strategies.append(NodeAffinitySchedulingStrategy(node_id=node_id, soft=False))
+                cpu_slots[node_id] -= 1
+                if len(strategies) == num_actors:
+                    break
+    return strategies
 
 
 @contextmanager

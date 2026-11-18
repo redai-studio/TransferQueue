@@ -27,6 +27,7 @@ from transfer_queue.sampler.seqlen_balanced_sampler import (
     get_seqlen_balanced_partitions,
 )
 from transfer_queue.sampler.sequential_sampler import SequentialSampler
+from transfer_queue.sampler.streaming_token_budget_sampler import StreamingTokenBudgetSampler
 
 
 class TestBaseSampler:
@@ -1130,6 +1131,692 @@ class TestKarmarkarKarp:
         assert sums[0] == sums[1] == 100
 
 
+class TestStreamingTokenBudgetSampler:
+    """Test cases for StreamingTokenBudgetSampler."""
+
+    class MockPartition:
+        """Minimal mock for DataPartitionStatus providing get_custom_meta."""
+
+        def __init__(self, custom_meta: dict[int, dict]):
+            self._custom_meta = custom_meta
+
+        def get_custom_meta(self, global_indices: list[int]) -> dict[int, dict]:
+            return {idx: self._custom_meta.get(idx, {}) for idx in global_indices}
+
+    @staticmethod
+    def _partition_with_uniform_lengths(indexes, length):
+        return TestStreamingTokenBudgetSampler.MockPartition({i: {"total_lengths": length} for i in indexes})
+
+    # ---- Initialization ----
+
+    def test_initialization_defaults(self):
+        sampler = StreamingTokenBudgetSampler()
+        assert isinstance(sampler, GRPOGroupNSampler)
+        assert sampler.n_samples_per_prompt == 1
+        assert sampler.balance_unit_multiplier == 1
+        assert sampler._buckets == {}
+        assert sampler._assigned_global == {}
+        assert sampler._resolved_lengths == {}
+
+    def test_initialization_invalid_balance_unit_multiplier(self):
+        with pytest.raises(ValueError) as exc_info:
+            StreamingTokenBudgetSampler(balance_unit_multiplier=0)
+        assert "balance_unit_multiplier must be positive" in str(exc_info.value)
+
+        with pytest.raises(ValueError):
+            StreamingTokenBudgetSampler(balance_unit_multiplier=-3)
+
+    def test_initialization_invalid_n_samples_per_prompt(self):
+        # Inherited validation from GRPOGroupNSampler.
+        with pytest.raises(ValueError) as exc_info:
+            StreamingTokenBudgetSampler(n_samples_per_prompt=0)
+        assert "must be positive" in str(exc_info.value)
+
+    # ---- Fallback path (no token_budget) ----
+
+    def test_fallback_to_grpo_without_token_budget(self):
+        """Without token_budget, delegate to the inherited GRPO sample()."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        ready_indexes = [0, 1, 2, 3, 4, 5, 6, 7]
+
+        sampled, consumed = sampler.sample(ready_indexes, batch_size=4, task_name="ref", partition_id="p0")
+
+        assert sampled == [0, 1, 2, 3]
+        assert consumed == [0, 1, 2, 3]
+
+    def test_fallback_strips_streaming_only_kwargs(self):
+        """Streaming-only kwargs must not leak into the GRPO fallback call."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        ready_indexes = [0, 1, 2, 3]
+
+        # dp_size / allow_underfill / partition are streaming extras; GRPO must
+        # not choke on them. (token_budget absent → fallback path.)
+        sampled, consumed = sampler.sample(
+            ready_indexes,
+            batch_size=2,
+            task_name="ref",
+            partition_id="p0",
+            dp_size=2,
+            allow_underfill=True,
+            partition=object(),
+        )
+
+        assert sampled == [0, 1]
+        assert consumed == [0, 1]
+
+    # ---- Argument validation (token_budget path) ----
+
+    def test_requires_dp_rank_and_dp_size(self):
+        sampler = StreamingTokenBudgetSampler()
+        with pytest.raises(ValueError) as exc_info:
+            sampler.sample([0, 1], batch_size=0, token_budget=100, partition=object())
+        assert "dp_rank" in str(exc_info.value)
+
+    def test_requires_partition(self):
+        sampler = StreamingTokenBudgetSampler()
+        with pytest.raises(ValueError) as exc_info:
+            sampler.sample(
+                [0, 1, 2, 3],
+                batch_size=0,
+                token_budget=100,
+                dp_rank=0,
+                dp_size=1,
+            )
+        assert "partition" in str(exc_info.value)
+
+    # ---- Basic token-budget slicing (single DP) ----
+
+    def test_single_dp_packs_without_overshooting_budget(self):
+        """Single DP packs the largest prefix that does NOT overshoot the budget.
+
+        With samples of length 100 and budget 250, the third sample would push the
+        slice to 300 > 250, so the slice stops at 2 samples (200). Including a
+        sample that overshoots the budget risks an oversized micro-batch (OOM).
+        """
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready_indexes = [0, 1, 2, 3]
+        partition = self._partition_with_uniform_lengths(ready_indexes, 100)
+
+        sampled, consumed = sampler.sample(
+            ready_indexes,
+            batch_size=0,
+            task_name="actor",
+            partition_id="p0",
+            token_budget=250,
+            dp_rank=0,
+            dp_size=1,
+            batch_index=0,
+            partition=partition,
+        )
+
+        assert sampled == consumed
+        # 100 + 100 = 200 <= 250; adding a third (300) would overshoot.
+        assert sampled == [0, 1]
+
+    def test_single_dp_exact_budget(self):
+        """When a prefix sums exactly to the budget, it is returned in full."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready_indexes = [0, 1, 2, 3]
+        partition = self._partition_with_uniform_lengths(ready_indexes, 100)
+
+        sampled, _ = sampler.sample(
+            ready_indexes,
+            batch_size=0,
+            task_name="actor",
+            partition_id="p0",
+            token_budget=200,  # exactly two samples
+            dp_rank=0,
+            dp_size=1,
+            batch_index=0,
+            partition=partition,
+        )
+
+        assert sampled == [0, 1]
+
+    def test_single_dp_oversized_sample_yields_at_least_one(self):
+        """A single sample exceeding the budget is still returned (progress)."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready_indexes = [0, 1, 2, 3]
+        partition = self._partition_with_uniform_lengths(ready_indexes, 1000)
+
+        sampled, consumed = sampler.sample(
+            ready_indexes,
+            batch_size=0,
+            task_name="actor",
+            partition_id="p0",
+            token_budget=100,  # smaller than a single sample
+            dp_rank=0,
+            dp_size=1,
+            batch_index=0,
+            partition=partition,
+        )
+
+        assert len(sampled) == 1
+        assert sampled == consumed
+
+    # ---- Cross-DP balancing ----
+
+    def test_cross_dp_token_balance(self):
+        """Two DPs at the same batch_index get token-balanced, disjoint slices."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready_indexes = [0, 1, 2, 3]
+        # Two long, two short → balanced split should pair long+short per DP.
+        partition = self.MockPartition(
+            {
+                0: {"total_lengths": 100},
+                1: {"total_lengths": 100},
+                2: {"total_lengths": 10},
+                3: {"total_lengths": 10},
+            }
+        )
+        common = dict(
+            task_name="actor",
+            partition_id="p0",
+            dp_size=2,
+            batch_index=0,
+            partition=partition,
+            token_budget=110,
+        )
+
+        sampled_0, consumed_0 = sampler.sample(ready_indexes, 0, dp_rank=0, **common)
+        sampled_1, consumed_1 = sampler.sample(ready_indexes, 0, dp_rank=1, **common)
+
+        # Disjoint and fully covering.
+        assert set(sampled_0).isdisjoint(sampled_1)
+        assert set(sampled_0 + sampled_1) == {0, 1, 2, 3}
+        assert sampled_0 == consumed_0
+        assert sampled_1 == consumed_1
+
+        lengths = {0: 100, 1: 100, 2: 10, 3: 10}
+        tok_0 = sum(lengths[i] for i in sampled_0)
+        tok_1 = sum(lengths[i] for i in sampled_1)
+        # Perfect balance: each DP gets one long + one short = 110.
+        assert tok_0 == tok_1 == 110
+
+    # ---- PP-stage cache (batch_index alignment) ----
+
+    def test_batch_index_cache_is_stable(self):
+        """Repeated requests for the same (dp_rank, batch_index) hit the cache."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready_indexes = [0, 1, 2, 3]
+        partition = self._partition_with_uniform_lengths(ready_indexes, 50)
+        kwargs = dict(
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=0,
+            dp_size=2,
+            batch_index=0,
+            partition=partition,
+            token_budget=50,
+        )
+
+        first, _ = sampler.sample(ready_indexes, 0, **kwargs)
+        # Second call with a DIFFERENT ready pool must still return the cached slice.
+        second, _ = sampler.sample([10, 11, 12, 13], 0, **kwargs)
+
+        assert first == second
+        assert first  # non-empty
+
+    def test_reprepare_does_not_mutate_served_dp_slice(self):
+        """Regression: a re-prepare triggered by ANOTHER dp's cache miss (under
+        production_done) must NOT re-pop or overwrite a dp already served for the
+        same batch_index.
+
+        Previously the production_done path dropped dp=0's guard entry (which
+        doubled as dp=0's data cache), so a re-prepare re-popped dp=0 and two PP
+        stages of dp=0 could receive DIFFERENT micro-batches → 1F1B activation /
+        packed_seq_params length mismatch (GDN cu_seqlens crash).
+        """
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        key = ("p0", "actor")
+        # dp=0 was already served batch_index=0 by an earlier PP stage's fetch.
+        served_slice = ([1, 2], [1, 2])
+        sampler._states.setdefault("p0", {}).setdefault("actor", {}).setdefault(0, {})[0] = served_slice
+        # Residue sitting in buckets that a buggy re-prepare could wrongly grab
+        # for dp=0 (and rightly serve for dp=1).
+        sampler._buckets[key] = {0: [90, 91], 1: [92]}
+        sampler._assigned_global[key] = {90, 91, 92}
+        sampler._resolved_lengths[key] = {90: 50, 91: 50, 92: 50}
+
+        partition = self.MockPartition({})
+        common = dict(
+            task_name="actor",
+            partition_id="p0",
+            dp_size=2,
+            batch_index=0,
+            partition=partition,
+            token_budget=50,
+            production_done=True,
+        )
+
+        # dp=1 requests the SAME batch_index=0 — a cache miss — with production_done.
+        dp1_slice, _ = sampler.sample([], 0, dp_rank=1, **common)
+
+        # dp=0's frozen slice is untouched (the old bug re-popped [90] into it).
+        assert sampler._states["p0"]["actor"][0][0] == served_slice
+        # dp=1 was still served its own (different) residue slice.
+        assert dp1_slice == [92]
+        # A second PP stage of dp=0 gets the identical cached slice (sample()
+        # returns (sampled, consumed); served_slice[0] is the sampled part).
+        dp0_again, _ = sampler.sample([], 0, dp_rank=0, **common)
+        assert dp0_again == served_slice[0]
+
+    def test_different_batch_index_advances_stream(self):
+        """Different batch_index consumes the next slice (no re-issue)."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready_all = [0, 1, 2, 3, 4, 5, 6, 7]
+        partition = self._partition_with_uniform_lengths(ready_all, 100)
+        base = dict(
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=0,
+            dp_size=1,
+            partition=partition,
+            token_budget=100,
+        )
+
+        b0, _ = sampler.sample(ready_all, 0, batch_index=0, **base)
+        # Remaining ready pool excludes what batch 0 took.
+        remaining = [i for i in ready_all if i not in b0]
+        b1, _ = sampler.sample(remaining, 0, batch_index=1, **base)
+
+        assert b0
+        assert b1
+        assert set(b0).isdisjoint(b1)
+
+    # ---- End-of-stream tail flush ----
+
+    def test_tail_flush_on_production_done_drains_all(self):
+        """production_done releases a sub-balance_unit remainder into the buckets.
+
+        A single batch_index returns one budget-sized micro-batch per DP, but the
+        tail flush guarantees EVERY ready sample is assigned to some DP bucket so
+        nothing is orphaned (which would livelock end-of-stream). We drain across
+        successive batch_index calls and assert full coverage with no overlap.
+        """
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2, balance_unit_multiplier=4)
+        # balance_unit = dp_size(2) * n(2) * mult(4) = 16, but only 4 ready.
+        all_indexes = [0, 1, 2, 3]
+        partition = self._partition_with_uniform_lengths(all_indexes, 10)
+
+        # The controller removes consumed samples from the ready pool, so we model
+        # that by feeding only the not-yet-drained indexes on each new batch_index.
+        drained: list[int] = []
+        for batch_index in range(4):  # more than enough to fully drain
+            ready_now = [i for i in all_indexes if i not in drained]
+            for dp_rank in (0, 1):
+                sampled, consumed = sampler.sample(
+                    ready_now,
+                    0,
+                    task_name="actor",
+                    partition_id="p0",
+                    dp_rank=dp_rank,
+                    dp_size=2,
+                    batch_index=batch_index,
+                    partition=partition,
+                    token_budget=10,
+                    production_done=True,
+                )
+                assert sampled == consumed
+                drained.extend(sampled)
+
+        # Every produced sample drained exactly once across the stream.
+        assert sorted(drained) == [0, 1, 2, 3]
+        assert len(drained) == len(set(drained))
+
+    def test_eos_drains_all_across_rounds_within_budget(self):
+        """Regression for the step-50 drain hang AND the EOS OOM.
+
+        At end-of-stream every produced sample must eventually be delivered (and
+        marked consumed) — but NO single micro-batch may exceed the token budget
+        (popping a whole bucket at once built a 17-sample mb → OOM). So a dp whose
+        bucket holds several budgets of residue is drained across SUCCESSIVE
+        batch_index rounds, each mb ≤ budget. This models the real consumer: each
+        dp advances its OWN batch_index on every non-empty fetch and stops when
+        the global partition is fully consumed.
+        """
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2, balance_unit_multiplier=4)
+        all_indexes = list(range(8))  # 4 GRPO groups
+        # Long per-sample length so each budget slice fits exactly ONE sample,
+        # forcing multi-round drain of any multi-sample bucket.
+        per_sample_len = 900
+        partition = self._partition_with_uniform_lengths(all_indexes, per_sample_len)
+        dp_size = 2
+        token_budget = 1000  # one 900-token sample fits; two (1800) do not
+
+        # All dps step through batch_index in lockstep (the sampler atomically
+        # prepares every dp's slice for a batch_index on first touch); we advance
+        # to the next batch_index once a round has been served, and stop when a
+        # whole round yields nothing.
+        drained: list[int] = []
+        for batch_index in range(20):  # bounded; must finish well within
+            # Model the controller: consumed samples are filtered OUT of the ready
+            # pool (scan_data_status excludes consumption_status==1), so already
+            # drained indexes are never re-offered.
+            ready_now = [i for i in all_indexes if i not in drained]
+            round_total = 0
+            for dp_rank in range(dp_size):
+                sampled, consumed = sampler.sample(
+                    ready_now,
+                    0,
+                    task_name="actor",
+                    partition_id="p0",
+                    dp_rank=dp_rank,
+                    dp_size=dp_size,
+                    batch_index=batch_index,
+                    partition=partition,
+                    token_budget=token_budget,
+                    production_done=True,
+                )
+                assert sampled == consumed
+                if sampled:
+                    # OOM guard: each delivered mb must respect the token budget.
+                    mb_tokens = len(sampled) * per_sample_len
+                    assert mb_tokens <= token_budget, f"oversized mb: {len(sampled)} samples = {mb_tokens} tok"
+                    drained.extend(sampled)
+                    round_total += len(sampled)
+            if round_total == 0:
+                break  # whole round empty → fully drained
+
+        # Every produced sample consumed exactly once across the multi-round drain.
+        assert sorted(drained) == all_indexes, f"orphaned: {set(all_indexes) - set(drained)}"
+        assert len(drained) == len(set(drained))
+        # Nothing left bucketed / assigned-but-unconsumed.
+        for bucket in sampler._buckets[("p0", "actor")].values():
+            assert bucket == [], f"residue left in bucket: {bucket}"
+        assert sampler._assigned_global[("p0", "actor")] == set()
+
+    def test_tail_flush_assigns_all_to_buckets(self):
+        """First production_done call must assign all ready samples to buckets."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2, balance_unit_multiplier=4)
+        ready_indexes = [0, 1, 2, 3]
+        partition = self._partition_with_uniform_lengths(ready_indexes, 10)
+
+        sampler.sample(
+            ready_indexes,
+            0,
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=0,
+            dp_size=2,
+            batch_index=0,
+            partition=partition,
+            token_budget=10,
+            production_done=True,
+        )
+
+        assigned = sampler._assigned_global[("p0", "actor")]
+        bucketed = set()
+        for bucket in sampler._buckets[("p0", "actor")].values():
+            bucketed.update(bucket)
+        # Everything not yet popped is still tracked in assigned and lives in a bucket.
+        assert assigned == bucketed
+        # All four samples are accounted for (either popped this call or bucketed).
+        popped = set(range(4)) - assigned
+        assert (assigned | popped) == {0, 1, 2, 3}
+
+    def test_eos_waits_for_downstream_fields_before_empty_cache(self):
+        """EOS waits for downstream fields before caching an empty result."""
+        from transfer_queue.controller import DataPartitionStatus
+
+        def schema(field_name: str) -> dict[str, dict[str, Any]]:
+            return {field_name: {"dtype": "torch.float32", "shape": (4,), "is_nested": False, "is_non_tensor": False}}
+
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        partition = DataPartitionStatus(partition_id="train_0")
+        partition.global_indexes.update([0, 1])
+        partition.actual_sample_count = 2
+        partition.pending_last_indexes.update([0, 1])
+        partition.has_pending_last = True
+        partition.pending_last_fields.update(["tokens"])
+        partition.set_custom_meta({0: {"total_lengths": 5}, 1: {"total_lengths": 5}})
+        partition.update_production_status([0, 1], ["tokens"], schema("tokens"))
+        assert partition.production_completed is True
+
+        data_fields = ["tokens", "advantages"]
+        production_done = partition.are_unconsumed_fields_ready("actor_train", data_fields)
+        assert production_done is False
+
+        sampled, consumed = sampler.sample(
+            [],
+            0,
+            task_name="actor_train",
+            partition_id="train_0",
+            dp_rank=0,
+            dp_size=1,
+            batch_index=0,
+            partition=partition,
+            token_budget=10,
+            production_done=production_done,
+        )
+        assert sampled == []
+        assert consumed == []
+        assert sampler._states == {}
+
+        partition.update_production_status([0, 1], ["advantages"], schema("advantages"))
+        ready = partition.scan_data_status(data_fields, "actor_train")
+        assert ready == [0, 1]
+        production_done = partition.are_unconsumed_fields_ready("actor_train", data_fields)
+        assert production_done is True
+
+        sampled, consumed = sampler.sample(
+            ready,
+            0,
+            task_name="actor_train",
+            partition_id="train_0",
+            dp_rank=0,
+            dp_size=1,
+            batch_index=0,
+            partition=partition,
+            token_budget=10,
+            production_done=production_done,
+        )
+        assert sampled == [0, 1]
+        assert consumed == [0, 1]
+
+    def test_no_complete_group_without_production_done_returns_empty(self):
+        """No complete GRPO group + not end-of-stream → return empty (wait for more)."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2, balance_unit_multiplier=4)
+        # Non-consecutive indexes → GRPOGroupNSampler finds no complete group of 2.
+        ready_indexes = [0, 2]
+        partition = self._partition_with_uniform_lengths(ready_indexes, 10)
+
+        sampled, consumed = sampler.sample(
+            ready_indexes,
+            0,
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=0,
+            dp_size=2,
+            batch_index=0,
+            partition=partition,
+            token_budget=10,
+            production_done=False,
+        )
+
+        assert sampled == []
+        assert consumed == []
+
+    def test_complete_group_drains_below_balance_unit(self):
+        """A single complete group is released even below balance_unit (trickle drain).
+
+        With long responses the producer trickles one group at a time and the ready
+        pool stays below balance_unit; the sampler must still make progress rather
+        than wait for a full unit forever.
+        """
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2, balance_unit_multiplier=4)
+        # balance_unit = 16, but a single consecutive group [0,1] is ready.
+        ready_indexes = [0, 1]
+        partition = self._partition_with_uniform_lengths(ready_indexes, 10)
+
+        got_any = False
+        for dp_rank in (0, 1):
+            sampled, _ = sampler.sample(
+                ready_indexes,
+                0,
+                task_name="actor",
+                partition_id="p0",
+                dp_rank=dp_rank,
+                dp_size=2,
+                batch_index=0,
+                partition=partition,
+                token_budget=10,
+                production_done=False,
+            )
+            got_any = got_any or bool(sampled)
+
+        assert got_any, "a complete group below balance_unit should still be released"
+
+    # ---- Missing total_lengths fallback ----
+
+    def test_missing_total_lengths_uses_budget_fallback(self):
+        """Samples lacking total_lengths fall back to token_budget (safe over-estimate)."""
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready_indexes = [0, 1, 2, 3]
+        # No custom_meta at all → every sample missing total_lengths.
+        partition = self.MockPartition({})
+
+        sampled, consumed = sampler.sample(
+            ready_indexes,
+            0,
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=0,
+            dp_size=1,
+            batch_index=0,
+            partition=partition,
+            token_budget=500,
+        )
+
+        # With fallback length == budget, one sample already meets the budget.
+        assert len(sampled) == 1
+        assert sampled == consumed
+
+    # ---- Assignment / no double-issue ----
+
+    def test_bucketed_samples_not_reassigned(self):
+        """Samples already sitting in a bucket are filtered out of the ready pool.
+
+        The sampler tracks bucketed-but-not-yet-popped samples in ``assigned`` and
+        excludes them from ``available_ready`` so a balance round never re-assigns a
+        sample that is already waiting in some DP's bucket. (Consumed samples are
+        filtered by the controller, not the sampler.)
+        """
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        # dp_size=2, budget small → each balance round assigns 2 samples (one per
+        # DP) but each DP pops only its budget slice, leaving the rest bucketed.
+        ready_all = [0, 1, 2, 3]
+        partition = self._partition_with_uniform_lengths(ready_all, 100)
+
+        # First call (batch 0) seeds buckets for both DPs.
+        sampler.sample(
+            ready_all,
+            0,
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=0,
+            dp_size=2,
+            batch_index=0,
+            partition=partition,
+            token_budget=100,
+        )
+        sampler.sample(
+            ready_all,
+            0,
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=1,
+            batch_index=0,
+            dp_size=2,
+            partition=partition,
+            token_budget=100,
+        )
+
+        assigned = sampler._assigned_global[("p0", "actor")]
+        bucketed = set()
+        for bucket in sampler._buckets[("p0", "actor")].values():
+            bucketed.update(bucket)
+        # Invariant: assigned set == union of bucket contents (no leak, no double-count).
+        assert assigned == bucketed
+        # No index appears in more than one DP bucket.
+        all_bucket_items = [i for b in sampler._buckets[("p0", "actor")].values() for i in b]
+        assert len(all_bucket_items) == len(set(all_bucket_items))
+
+    # ---- clear_cache ----
+
+    def test_clear_cache_removes_partition_state(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready_indexes = [0, 1, 2, 3]
+        partition = self._partition_with_uniform_lengths(ready_indexes, 50)
+
+        sampler.sample(
+            ready_indexes,
+            0,
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=0,
+            dp_size=1,
+            batch_index=0,
+            partition=partition,
+            token_budget=50,
+        )
+
+        # State should now exist for p0.
+        assert any(k[0] == "p0" for k in sampler._buckets)
+        assert "p0" in sampler._states
+
+        sampler.clear_cache("p0")
+
+        assert all(k[0] != "p0" for k in sampler._buckets)
+        assert all(k[0] != "p0" for k in sampler._assigned_global)
+        assert all(k[0] != "p0" for k in sampler._resolved_lengths)
+        assert "p0" not in sampler._states
+        # Internal GRPO scratch state used by balance rounds must be cleared too.
+        assert "__streaming_internal__" not in sampler._states
+
+    def test_clear_cache_only_affects_target_partition(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        for pid in ("p0", "p1"):
+            partition = self._partition_with_uniform_lengths([0, 1, 2, 3], 50)
+            sampler.sample(
+                [0, 1, 2, 3],
+                0,
+                task_name="actor",
+                partition_id=pid,
+                dp_rank=0,
+                dp_size=1,
+                batch_index=0,
+                partition=partition,
+                token_budget=50,
+            )
+
+        sampler.clear_cache("p0")
+
+        assert all(k[0] != "p0" for k in sampler._buckets)
+        assert any(k[0] == "p1" for k in sampler._buckets)
+
+    # ---- Empty input ----
+
+    def test_empty_ready_indexes_returns_empty(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        partition = self.MockPartition({})
+
+        sampled, consumed = sampler.sample(
+            [],
+            0,
+            task_name="actor",
+            partition_id="p0",
+            dp_rank=0,
+            dp_size=1,
+            batch_index=0,
+            partition=partition,
+            token_budget=100,
+        )
+
+        assert sampled == []
+        assert consumed == []
+
+
 class TestSamplerIntegration:
     """Integration tests for samplers."""
 
@@ -1202,6 +1889,275 @@ class TestSamplerIntegration:
             except Exception:
                 # Some samplers might not handle zero batch size
                 pass
+
+
+class TestStreamingTokenBudgetSamplerWindowQuota:
+    """Per-window global dispatch quota + is_window_drained (multi-mini)."""
+
+    @staticmethod
+    def _partition(indexes, length=10):
+        return TestStreamingTokenBudgetSampler.MockPartition({i: {"total_lengths": length} for i in indexes})
+
+    @staticmethod
+    def _drive_window(
+        sampler,
+        partition,
+        ready,
+        *,
+        window_id,
+        window_quota,
+        dp_size,
+        start_batch_index,
+        consumed_all=None,
+        max_rounds=50,
+    ):
+        """Pop from a window across successive batch_indexes until it stops
+        dispatching, returning the total samples handed out across all DPs.
+
+        Mirrors the controller: consumed samples are removed from the ready pool
+        so they never reappear in a later fetch's ``ready_indexes``. Pass a shared
+        ``consumed_all`` set to carry consumption across consecutive windows.
+        """
+        if consumed_all is None:
+            consumed_all = set()
+        total = 0
+        for r in range(max_rounds):
+            batch_index = start_batch_index + r
+            got_this_round = 0
+            for dp_rank in range(dp_size):
+                sampled, consumed = sampler.sample(
+                    [i for i in ready if i not in consumed_all],
+                    0,
+                    task_name="actor_train",
+                    partition_id="train_0",
+                    token_budget=10,  # 1 sample per token-budget slice (length=10)
+                    dp_rank=dp_rank,
+                    dp_size=dp_size,
+                    partition=partition,
+                    batch_index=batch_index,
+                    rollout_mini_index=window_id,
+                    window_quota=window_quota,
+                    production_done=False,
+                )
+                consumed_all.update(consumed)
+                got_this_round += len(sampled)
+            total += got_this_round
+            if got_this_round == 0:
+                break
+        return total
+
+    def test_window_dispatch_capped_at_quota(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        ready = list(range(16))  # 16 ready, quota 8 → only 8 dispatched for window 0
+        partition = self._partition(ready)
+
+        total = self._drive_window(
+            sampler, partition, ready, window_id=0, window_quota=8, dp_size=2, start_batch_index=0
+        )
+        assert total == 8
+        assert sampler._dispatched[("train_0", "actor_train")][0] == 8
+        # window_dispatched exposes the same GLOBAL count for the consumer log
+        # (no cross-DP all_reduce needed).
+        assert sampler.window_dispatched("train_0", "actor_train", 0) == 8
+        assert sampler.window_dispatched("train_0", "actor_train", 99) == 0  # untouched window
+
+    def test_is_window_drained_flips_at_quota(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        ready = list(range(16))
+        partition = self._partition(ready)
+
+        assert not sampler.is_window_drained(
+            "train_0", "actor_train", 0, window_quota=8, production_done=False, partition_drained=False
+        )
+        self._drive_window(sampler, partition, ready, window_id=0, window_quota=8, dp_size=2, start_batch_index=0)
+        assert sampler.is_window_drained(
+            "train_0", "actor_train", 0, window_quota=8, production_done=False, partition_drained=False
+        )
+
+    def test_second_window_independent(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        ready = list(range(16))  # quota 8 per window → window 0 takes 8, window 1 the residual 8
+        partition = self._partition(ready)
+
+        consumed: set[int] = set()
+        self._drive_window(
+            sampler,
+            partition,
+            ready,
+            window_id=0,
+            window_quota=8,
+            dp_size=2,
+            start_batch_index=0,
+            consumed_all=consumed,
+        )
+        total_w1 = self._drive_window(
+            sampler,
+            partition,
+            ready,
+            window_id=1,
+            window_quota=8,
+            dp_size=2,
+            start_batch_index=1_000_000,
+            consumed_all=consumed,
+        )
+        assert total_w1 == 8
+        assert sampler._dispatched[("train_0", "actor_train")][1] == 8
+
+    def test_pp_replay_counts_once(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        ready = list(range(16))
+        partition = self._partition(ready)
+
+        common = dict(
+            task_name="actor_train",
+            partition_id="train_0",
+            token_budget=10,
+            dp_size=2,
+            partition=partition,
+            batch_index=0,
+            rollout_mini_index=0,
+            window_quota=8,
+            production_done=False,
+        )
+        sampler.sample(ready, 0, dp_rank=0, **common)
+        dispatched_after_first = sampler._dispatched[("train_0", "actor_train")][0]
+        # Same (dp, batch_index) again = PP-stage replay → cache HIT, no re-count.
+        sampler.sample(ready, 0, dp_rank=0, **common)
+        assert sampler._dispatched[("train_0", "actor_train")][0] == dispatched_after_first
+
+    def test_underproduced_final_window_drains_via_partition(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        ready = [0, 1]  # only 2 produced but quota is 8 → quota never reached
+        partition = self._partition(ready)
+        self._drive_window(sampler, partition, ready, window_id=0, window_quota=8, dp_size=2, start_batch_index=0)
+
+        # Not drained on quota alone...
+        assert not sampler.is_window_drained(
+            "train_0", "actor_train", 0, window_quota=8, production_done=False, partition_drained=False
+        )
+        # ...but drained once the partition is fully produced + consumed.
+        assert sampler.is_window_drained(
+            "train_0", "actor_train", 0, window_quota=8, production_done=True, partition_drained=True
+        )
+
+    def test_legacy_fallback_does_not_touch_dispatched(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        # No token_budget → GRPO fallback path.
+        sampler.sample([0, 1, 2, 3], batch_size=2, task_name="ref", partition_id="train_0")
+        assert sampler._dispatched == {}
+
+    def test_clear_cache_drops_dispatched(self):
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=2)
+        ready = list(range(16))
+        partition = self._partition(ready)
+        self._drive_window(sampler, partition, ready, window_id=0, window_quota=8, dp_size=2, start_batch_index=0)
+        assert ("train_0", "actor_train") in sampler._dispatched
+        sampler.clear_cache("train_0")
+        assert ("train_0", "actor_train") not in sampler._dispatched
+
+
+class TestStreamingTokenBudgetSamplerPerRoundDummy:
+    """Per-round DUMMY/END alignment (multi-DP MoE lockstep)."""
+
+    @staticmethod
+    def _partition(indexes, length=100):
+        return TestStreamingTokenBudgetSampler.MockPartition({i: {"total_lengths": length} for i in indexes})
+
+    @staticmethod
+    def _drive_lockstep(
+        sampler, partition, ready, *, dp_size, token_budget, window_quota=None, production_done=True, max_rounds=50
+    ):
+        """Simulate the consumer for ALL dps in lockstep by batch_index.
+
+        Returns per-dp (real_count, dummy_count). At each batch_index, for every
+        dp: a non-empty slice = real; else is_dummy_round → dummy; else END for
+        that dp. Stops when every dp has ended. Consumed indexes are removed from
+        the ready pool (mirrors the controller)."""
+        real = [0] * dp_size
+        dummy = [0] * dp_size
+        ended = [False] * dp_size
+        consumed: set[int] = set()
+        for r in range(max_rounds):
+            for dp in range(dp_size):
+                if ended[dp]:
+                    continue
+                sampled, cons = sampler.sample(
+                    [i for i in ready if i not in consumed],
+                    0,
+                    task_name="actor_train",
+                    partition_id="train_0",
+                    token_budget=token_budget,
+                    dp_rank=dp,
+                    dp_size=dp_size,
+                    partition=partition,
+                    batch_index=r,
+                    rollout_mini_index=0,
+                    window_quota=window_quota,
+                    production_done=production_done,
+                )
+                if sampled:
+                    consumed.update(cons)
+                    real[dp] += 1
+                elif sampler.is_dummy_round("train_0", "actor_train", dp, r):
+                    dummy[dp] += 1
+                else:
+                    ended[dp] = True
+            if all(ended):
+                break
+        return real, dummy
+
+    def test_uneven_slices_equalized_by_dummy_rounds(self):
+        # 5 unit-length groups across dp_size=2 → tail-flush gives dp0 one extra
+        # slice (3 vs 2). token_budget=100 == length → exactly 1 sample per slice.
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready = list(range(5))
+        partition = self._partition(ready, length=100)
+
+        real, dummy = self._drive_lockstep(sampler, partition, ready, dp_size=2, token_budget=100)
+
+        assert sum(real) == 5  # every produced sample dispatched (no starvation)
+        # All dps run the SAME number of micro-batches (real + dummy) → equal
+        # EP all-to-all counts → no MoE cross-collective deadlock.
+        totals = [real[dp] + dummy[dp] for dp in range(2)]
+        assert totals[0] == totals[1]
+        assert min(dummy) == 0 and max(dummy) >= 1  # the short dp padded with dummies
+
+    def test_no_dummy_when_balanced(self):
+        # 4 equal-length groups split evenly → equal slices → no dummy rounds.
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready = list(range(4))
+        partition = self._partition(ready, length=100)
+
+        real, dummy = self._drive_lockstep(sampler, partition, ready, dp_size=2, token_budget=100)
+
+        assert sum(real) == 4
+        assert real[0] == real[1]
+        assert dummy == [0, 0]
+
+    def test_quota_before_eos_still_pads_dummy(self):
+        # Regression for the fully-async MoE hang: the producer runs ahead, so a
+        # window ends by QUOTA while production_done is still False. An odd quota
+        # (3 over dp_size=2) makes one dp need an extra real round; the trailing dp
+        # must still be DUMMY-padded on the quota-drained round — NOT ended early —
+        # so both dps run equal micro-batch counts (equal EP all-to-all → no hang).
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1)
+        ready = list(range(6))
+        partition = self._partition(ready, length=100)
+
+        real, dummy = self._drive_lockstep(
+            sampler,
+            partition,
+            ready,
+            dp_size=2,
+            token_budget=100,
+            window_quota=3,
+            production_done=False,  # producer NOT done → dummy must fire on quota-drain
+        )
+
+        assert sum(real) == 3  # exactly the window quota dispatched
+        totals = [real[dp] + dummy[dp] for dp in range(2)]
+        assert totals[0] == totals[1]  # equal mb counts despite odd quota
+        assert min(dummy) == 0 and max(dummy) >= 1  # short dp padded, not ended early
 
 
 if __name__ == "__main__":

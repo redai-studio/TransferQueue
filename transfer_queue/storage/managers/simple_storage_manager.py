@@ -38,6 +38,7 @@ from transfer_queue.storage.simple_storage import (
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.zmq_utils import (
+    TQ_REQUEST_TIMEOUT_S,
     TQ_SOCKET_POOL_SIZE,
     ZMQMessage,
     ZMQRequestType,
@@ -49,7 +50,9 @@ from transfer_queue.utils.zmq_utils import (
 
 logger = get_logger(__name__)
 
-TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT = int(os.environ.get("TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT", 200))  # seconds
+TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT = float(
+    os.environ.get("TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT", str(TQ_REQUEST_TIMEOUT_S))
+)
 
 # Attempts per storage-unit request, including the first. Each one must use a new connection: a
 # DEALER silently queues messages for a peer it never reached, so no timeout can catch that.
@@ -555,10 +558,25 @@ class AsyncSimpleStorageManager(StorageManager):
             raise
 
         partition_id = metadata.partition_ids[0]
+
+        # Forward any user-defined custom_meta carried on the BatchMeta so it lands
+        # atomically with the readiness notification (avoids the put/set_custom_meta
+        # race for streaming consumers). Only sent when at least one sample has it.
+        user_custom_meta_list = metadata.get_all_custom_meta()
+        user_custom_meta: dict[int, dict[str, Any]] | None = None
+        if any(user_custom_meta_list):
+            user_custom_meta = {
+                metadata.global_indexes[i]: user_custom_meta_list[i]
+                for i in range(len(user_custom_meta_list))
+                if user_custom_meta_list[i]
+            }
+
         await self.notify_data_update(
             partition_id,
             metadata.global_indexes,
             field_schema,
+            user_custom_meta=user_custom_meta,
+            require_ack=True,
         )
 
     async def update_data(
