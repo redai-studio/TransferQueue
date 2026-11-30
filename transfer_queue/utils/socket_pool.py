@@ -44,7 +44,8 @@ which then routes replies non-deterministically between them.
 
 ``zmq.asyncio.Context`` is shared module-wide per asyncio loop because it
 is loop-bound but otherwise process-wide; multiple managers on the same
-loop share one context.
+loop share one context. Set ``ZMQ_MAX_SOCKETS`` to override libzmq's socket
+limit for each new context. ``TQ_POOL_SIZE`` controls each peer pool separately.
 """
 
 from __future__ import annotations
@@ -87,6 +88,15 @@ def _context_for_loop() -> zmq.asyncio.Context:
     ctx = _CONTEXTS.get(loop_id)
     if ctx is None:
         ctx = zmq.asyncio.Context()
+        max_sockets = os.environ.get("ZMQ_MAX_SOCKETS")
+        if max_sockets is not None:
+            # libzmq allocates its socket slots when the first socket is opened.
+            try:
+                ctx.set(zmq.MAX_SOCKETS, int(max_sockets))
+            except (ValueError, OverflowError, zmq.ZMQError) as exc:
+                ctx.term()
+                raise ValueError(f"Invalid ZMQ_MAX_SOCKETS={max_sockets!r}: {exc}") from exc
+            logger.info("Socket pool context ZMQ_MAX_SOCKETS=%d", ctx.get(zmq.MAX_SOCKETS))
         _CONTEXTS[loop_id] = ctx
     return ctx
 
