@@ -36,6 +36,8 @@ jobs:
         # Get the host IP
         HOST_IP=$(hostname -I | awk '{print $1}')
         echo "Host IP: $HOST_IP"
+        # Ray saves the token for subsequent steps on this runner. Keep it out of the logs.
+        ray get-auth-token --generate > /dev/null
         # Start Ray with node resource
         ray start --head --resources="{\"node:$HOST_IP\":1}"
         ray status

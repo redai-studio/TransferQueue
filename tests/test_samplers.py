@@ -697,6 +697,33 @@ class TestSeqlenBalancedSampler:
         def get_custom_meta(self, global_indices: list[int]) -> dict[int, dict]:
             return {idx: self._custom_meta.get(idx, {}) for idx in global_indices}
 
+    def test_custom_partition_transforms_before_caching(self) -> None:
+        sampler = SeqlenBalancedSampler(dp_size=2)
+        partition = self.MockPartition({i: {"total_lengths": i + 1} for i in range(4)})
+
+        def split(lengths: list[int], ranks: int) -> list[list[int]]:
+            assert lengths == [1, 2, 3, 4] and ranks == 2
+            return [[3], [0, 1, 2]]
+
+        result = sampler.sample(
+            [0, 1, 2, 3],
+            2,
+            partition=partition,
+            dp_rank=0,
+            partition_fn=split,
+            assignment_transform=lambda groups: groups[::-1],
+        )
+        assert result == ([0, 1, 2], [0, 1, 2])
+        assert sampler.sample([], 2, dp_rank=1) == ([3], [3])
+
+    def test_rejected_partition_does_not_poison_retry(self) -> None:
+        sampler = SeqlenBalancedSampler(dp_size=2)
+        partition = self.MockPartition({i: {"total_lengths": 1} for i in range(4)})
+        ready = [0, 1, 2, 3]
+        with pytest.raises(ValueError, match="duplicate"):
+            sampler.sample(ready, 2, partition=partition, partition_fn=lambda *_: [[0, 1], [1, 3]])
+        assert sampler.sample(ready, 2, partition=partition, partition_fn=lambda *_: [[0], [1, 2, 3]]) == ([0], [0])
+
     # ---- Initialization tests ----
 
     def test_initialization_invalid_dp_size(self):

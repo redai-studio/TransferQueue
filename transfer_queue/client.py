@@ -17,6 +17,7 @@ import asyncio
 import os
 import threading
 from typing import Any, Callable
+from uuid import uuid4
 
 import torch
 import zmq
@@ -110,7 +111,6 @@ class AsyncTransferQueueClient:
         )
 
     # ==================== Basic API ====================
-    @with_controller_socket
     async def async_get_meta(
         self,
         data_fields: list[str],
@@ -174,6 +174,34 @@ class AsyncTransferQueueClient:
             ... ))
             >>> print(batch_meta.is_ready)  # May be False if some samples not ready
         """
+        # Generate once OUTSIDE the socket retry wrapper. A lost insert reply
+        # must replay the same allocation, even when retry uses a fresh DEALER.
+        return await self._async_get_meta_rpc(
+            data_fields=data_fields,
+            batch_size=batch_size,
+            partition_id=partition_id,
+            mode=mode,
+            task_name=task_name,
+            sampling_config=sampling_config,
+            token_budget=token_budget,
+            is_last=is_last,
+            insert_request_id=uuid4().hex if mode == "insert" else None,
+        )
+
+    @with_controller_socket
+    async def _async_get_meta_rpc(
+        self,
+        data_fields: list[str],
+        batch_size: int | None = None,
+        partition_id: str = "",
+        mode: str = "fetch",
+        task_name: str | None = None,
+        sampling_config: dict[str, Any] | None = None,
+        token_budget: int | None = None,
+        is_last: bool = False,
+        insert_request_id: str | None = None,
+        socket: zmq.asyncio.Socket | None = None,
+    ) -> BatchMeta:
         assert socket is not None
         request_msg = ZMQMessage.create(
             request_type=ZMQRequestType.GET_META,  # type: ignore[arg-type]
@@ -191,6 +219,7 @@ class AsyncTransferQueueClient:
                 # the controller can flag end-of-stream without a preset total. Only
                 # meaningful in mode="insert".
                 "is_last": is_last,
+                "insert_request_id": insert_request_id,
             },
         )
 
@@ -202,6 +231,8 @@ class AsyncTransferQueueClient:
         )
 
         if response_msg.request_type == ZMQRequestType.GET_META_RESPONSE:
+            if response_msg.body.get("error"):
+                raise RuntimeError(response_msg.body["error"])
             return response_msg.body["metadata"]
         else:
             raise RuntimeError(
@@ -1125,6 +1156,8 @@ class AsyncTransferQueueClient:
             )
 
             if response_msg.request_type == ZMQRequestType.KV_RETRIEVE_META_RESPONSE:
+                if response_msg.body.get("error"):
+                    raise RuntimeError(response_msg.body["error"])
                 return response_msg.body.get("metadata", BatchMeta.empty())
 
             raise RuntimeError(

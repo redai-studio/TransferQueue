@@ -21,7 +21,7 @@ import time
 import weakref
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable
+from typing import Any, Callable, Coroutine
 from uuid import uuid4
 
 import ray
@@ -45,6 +45,7 @@ TQ_STORAGE_HANDSHAKE_TIMEOUT = int(os.environ.get("TQ_STORAGE_HANDSHAKE_TIMEOUT"
 TQ_STORAGE_HANDSHAKE_RETRY_INTERVAL = int(os.environ.get("TQ_STORAGE_HANDSHAKE_RETRY_INTERVAL", 1))
 TQ_STORAGE_HANDSHAKE_MAX_RETRIES = int(os.environ.get("TQ_STORAGE_HANDSHAKE_MAX_RETRIES", 3))
 TQ_DATA_UPDATE_RESPONSE_TIMEOUT = int(os.environ.get("TQ_DATA_UPDATE_RESPONSE_TIMEOUT", 30))
+_REPLAY_ACK_RECOVERY_TIMEOUT = 5.0
 
 
 def _run_notify_loop(notify_loop: asyncio.AbstractEventLoop) -> None:
@@ -208,6 +209,8 @@ class StorageManager(ABC):
         field_schema: dict[str, dict[str, Any]],
         custom_backend_meta: dict[int, dict[str, Any]] | None = None,
         user_custom_meta: dict[int, dict[str, Any]] | None = None,
+        *,
+        replay_update_id: str | None = None,
     ) -> None:
         """
         Notify controller that new data is ready.
@@ -219,6 +222,7 @@ class StorageManager(ABC):
             custom_backend_meta: Per-field custom_meta for each sample, in {global_index: {field: custom_meta}} format.
             user_custom_meta: User-defined per-sample custom_meta in {global_index: {...}} format. When provided,
                 the controller writes it before marking samples ready, so it lands atomically with readiness.
+            replay_update_id: Controller-issued token for an immutable replay body update.
         """
 
         if not self.controller_info:
@@ -241,25 +245,59 @@ class StorageManager(ABC):
                 }
             normalized_field_schema[field_name] = field_copy
 
+        body = {
+            "partition_id": partition_id,
+            "global_indexes": global_indexes,
+            "field_schema": normalized_field_schema,
+            "custom_backend_meta": custom_backend_meta,
+            "user_custom_meta": user_custom_meta,
+        }
+        if replay_update_id is not None:
+            body["replay_update_id"] = replay_update_id
         request_msg = ZMQMessage.create(
             request_type=ZMQRequestType.NOTIFY_DATA_UPDATE,  # type: ignore[arg-type]
             sender_id=self.storage_manager_id,
-            body={
-                "partition_id": partition_id,
-                "global_indexes": global_indexes,
-                "field_schema": normalized_field_schema,
-                "custom_backend_meta": custom_backend_meta,
-                "user_custom_meta": user_custom_meta,
-            },
+            body=body,
         ).serialize()
 
-        thread_future = asyncio.run_coroutine_threadsafe(
-            self._notify_and_wait(request_msg),
-            self._notify_loop,
-        )
+        notification: Coroutine[Any, Any, bool | None]
+        if replay_update_id is None:
+            notification = self._notify_and_wait(request_msg)
+        else:
+            notification = self._notify_replay_update(request_msg, partition_id, global_indexes, replay_update_id)
+        thread_future = asyncio.run_coroutine_threadsafe(notification, self._notify_loop)
         await asyncio.wrap_future(thread_future)
 
-    async def _notify_and_wait(self, request_msg: list) -> None:
+    async def _notify_replay_update(
+        self, request_msg: list, partition_id: str, global_indexes: list[int], update_id: str
+    ) -> None:
+        try:
+            await self._notify_and_wait(request_msg, replay_update_id=update_id)
+        except TimeoutError:
+            query = ZMQMessage.create(
+                request_type=ZMQRequestType.NOTIFY_DATA_UPDATE,
+                sender_id=self.storage_manager_id,
+                body={
+                    "partition_id": partition_id,
+                    "global_indexes": global_indexes,
+                    "replay_update_id": update_id,
+                    "replay_status_only": True,
+                },
+            ).serialize()
+
+            async def recover() -> None:
+                committed = await self._notify_and_wait(query, replay_update_id=update_id, status_only=True)
+                if not committed:
+                    await self._notify_and_wait(request_msg, replay_update_id=update_id)
+
+            try:
+                await asyncio.wait_for(recover(), timeout=_REPLAY_ACK_RECOVERY_TIMEOUT)
+            except TimeoutError as error:
+                raise TimeoutError("Timed out recovering the replay production-status ACK") from error
+
+    async def _notify_and_wait(
+        self, request_msg: list, *, replay_update_id: str | None = None, status_only: bool = False
+    ) -> bool:
         """Send a data status notification to the controller and block until ACK is received."""
         identity = f"{self.storage_manager_id}-notify-{uuid4().hex[:8]}".encode()
         sock = None
@@ -299,6 +337,10 @@ class StorageManager(ABC):
                     continue
 
                 response_body = response_msg.body if isinstance(response_msg.body, dict) else {}
+                if replay_update_id is not None and response_body.get("replay_update_id") != replay_update_id:
+                    raise RuntimeError("Mismatched replay production-status ACK")
+                if status_only and response_body.get("replay_update_pending") is True:
+                    return False
                 if response_body.get("success") is not True:
                     raise RuntimeError(
                         "Controller rejected the production-status update "
@@ -309,7 +351,7 @@ class StorageManager(ABC):
                     f"[{self.storage_manager_id}]: Get data status update ACK response "
                     f"from controller id #{response_msg.sender_id} successfully."
                 )
-                return
+                return True
         finally:
             try:
                 if sock is not None and not sock.closed:
@@ -708,12 +750,15 @@ class KVStorageManager(StorageManager):
                 if user_custom_meta_list[i]
             }
 
+        replay_update_id = metadata.extra_info.get("replay_update_id")
+        replay_args = {"replay_update_id": replay_update_id} if replay_update_id is not None else {}
         await self.notify_data_update(
             partition_id,
             metadata.global_indexes,
             field_schema,
             per_field_custom_backend_meta,
             user_custom_meta,
+            **replay_args,
         )
 
     async def get_data(self, metadata: BatchMeta) -> TensorDict:

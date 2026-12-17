@@ -290,11 +290,14 @@ class AsyncSimpleStorageManager(StorageManager):
                 if user_custom_meta_list[i]
             }
 
+        replay_update_id = metadata.extra_info.get("replay_update_id")
+        replay_args = {"replay_update_id": replay_update_id} if replay_update_id is not None else {}
         await self.notify_data_update(
             partition_id,
             metadata.global_indexes,
             field_schema,
             user_custom_meta=user_custom_meta,
+            **replay_args,
         )
 
     @with_storage_unit_socket
