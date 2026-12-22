@@ -15,9 +15,10 @@
 
 import logging
 import os
-from typing import Any
+from typing import Any, Sequence
 
 from transfer_queue.sampler.grpo_group_n_sampler import GRPOGroupNSampler
+from transfer_queue.sampler.runtime_cost import compute_sample_runtime_weight, validate_cost_weights
 from transfer_queue.sampler.seqlen_balanced_sampler import get_seqlen_balanced_partitions
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,7 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
         self,
         n_samples_per_prompt: int = 1,
         balance_unit_multiplier: int = 1,
+        cost_weights: Sequence[float] | None = None,
     ):
         """Create a streaming token-budget sampler.
 
@@ -80,11 +82,15 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
                 samples from the ready pool at a time. Larger values give
                 better token balance but require waiting for more samples to
                 be ready before any DP can progress. Default 1 = minimum unit.
+            cost_weights: Optional 6-element non-negative runtime cost vector
+                used to weight cross-DP balancing while keeping per-microbatch
+                token budgets strictly on ``total_lengths``.
         """
         super().__init__(n_samples_per_prompt=n_samples_per_prompt)
         if balance_unit_multiplier <= 0:
             raise ValueError(f"balance_unit_multiplier must be positive, got {balance_unit_multiplier}")
         self.balance_unit_multiplier = balance_unit_multiplier
+        self._cost_weights = validate_cost_weights(cost_weights)
 
         # Per (partition_id, task_name) state.
         # _buckets[(pid, tn)][dp_rank] -> list[int] of indexes assigned to this DP
@@ -205,6 +211,11 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
         # by batch_index and removes the order-dependent state mutation that
         # broke PP>1 (orphaned-in-``assigned`` samples → under-consume/deadlock).
         if batch_index is not None:
+            active_cost_weights = (
+                validate_cost_weights(kwargs.get("cost_weights"))
+                if kwargs.get("cost_weights") is not None
+                else self._cost_weights
+            )
             self._prepare_batch_index(
                 partition_id,
                 task_name,
@@ -217,11 +228,17 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
                 production_done,
                 window_id,
                 window_quota,
+                cost_weights=active_cost_weights,
             )
             return self._states.get(partition_id, {}).get(task_name, {}).get(dp_rank, {}).get(batch_index, ([], []))
 
         # Fallback: no batch_index (should not happen on the streaming path) —
         # serve this single dp_rank immediately from shared state.
+        active_cost_weights = (
+            validate_cost_weights(kwargs.get("cost_weights"))
+            if kwargs.get("cost_weights") is not None
+            else self._cost_weights
+        )
         return self._extract_one_dp(
             partition_id,
             task_name,
@@ -232,7 +249,12 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
             ready_indexes,
             partition,
             batch_index,
+            cost_weights=active_cost_weights,
         )
+
+    def update_cost_weights(self, cost_weights: Sequence[float] | None) -> None:
+        """Update runtime cost weights used for subsequent cross-DP balance rounds."""
+        self._cost_weights = validate_cost_weights(cost_weights)
 
     def _prepare_batch_index(
         self,
@@ -247,6 +269,7 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
         production_done: bool = False,
         window_id: int | None = None,
         window_quota: int | None = None,
+        cost_weights: tuple[float, ...] | None = None,
     ) -> None:
         """Atomically prepare and cache one micro-batch slice for every dp_rank
         at ``batch_index``.
@@ -328,7 +351,14 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
             round_size = min(balance_unit, (len(available_ready) // group) * group)
             prev_avail = len(available_ready)
             if not self._run_balance_round(
-                available_ready, round_size, dp_size, partition, buckets, assigned, resolved_lengths
+                available_ready,
+                round_size,
+                dp_size,
+                partition,
+                buckets,
+                assigned,
+                resolved_lengths,
+                cost_weights=cost_weights,
             ):
                 break
             available_ready = [i for i in available_ready if i not in assigned]
@@ -346,7 +376,15 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
         # advantages are precomputed per-sample upstream.  Cross-dp imbalance
         # from this uneven flush is corrected by the iterator's dummy-pad.
         if is_eos and available_ready:
-            self._flush_tail(available_ready, dp_size, partition, buckets, assigned, resolved_lengths)
+            self._flush_tail(
+                available_ready,
+                dp_size,
+                partition,
+                buckets,
+                assigned,
+                resolved_lengths,
+                cost_weights=cost_weights,
+            )
             available_ready = [i for i in available_ready if i not in assigned]
 
         # ── Phase 3: slice one budget-sized mb per dp ────────────────────────
@@ -461,6 +499,7 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
         ready_indexes: list[int],
         partition,
         batch_index: int | None,
+        cost_weights: tuple[float, ...] | None = None,
     ) -> tuple[list[int], list[int]]:
         """Legacy single-dp extraction (fallback when batch_index is None)."""
         key = (partition_id, task_name)
@@ -496,6 +535,7 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
                     buckets,
                     assigned,
                     resolved_lengths,
+                    cost_weights=cost_weights,
                 )
                 if assigned_this_round:
                     available_ready = [i for i in available_ready if i not in assigned]
@@ -568,6 +608,7 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
         buckets: dict[int, list[int]],
         assigned: set,
         resolved_lengths: dict[int, int],
+        cost_weights: tuple[float, ...] | None = None,
     ) -> bool:
         """Pull balance_unit GRPO-complete groups from available_ready, balance
         token totals across dp_size DP buckets, and append to per-DP buckets.
@@ -635,7 +676,15 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
         # with balanced token sums — making per-DP micro-batch counts equal in
         # the common case (token packing may still differ by one mb at the
         # margins, which the schedule's dummy-pad barrier handles).
-        balanced = get_seqlen_balanced_partitions(sample_lengths, dp_size, equal_size=True)
+        sample_weights = [
+            compute_sample_runtime_weight(
+                custom_meta.get(i, {}),
+                cost_weights=cost_weights,
+                default_length=tl,
+            )
+            for i, tl in zip(grpo_sampled, sample_lengths, strict=False)
+        ]
+        balanced = get_seqlen_balanced_partitions(sample_weights, dp_size, equal_size=True)
         for dp_i, sample_idx_list in enumerate(balanced):
             dp_samples = [grpo_sampled[j] for j in sample_idx_list]
             buckets.setdefault(dp_i, []).extend(dp_samples)
@@ -651,6 +700,7 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
         buckets: dict[int, list[int]],
         assigned: set,
         resolved_lengths: dict[int, int],
+        cost_weights: tuple[float, ...] | None = None,
     ) -> None:
         """End-of-stream flush: distribute ALL remaining ready samples across
         DP buckets, bypassing GRPO-group and balance_unit constraints.
@@ -675,8 +725,16 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
             resolved_lengths[idx] = tl
 
         if len(leftover) >= dp_size:
-            # Token-balance the leftover across all DPs (variable count per DP).
-            parts = get_seqlen_balanced_partitions(lengths, dp_size, equal_size=False)
+            tail_weights = [
+                compute_sample_runtime_weight(
+                    custom_meta.get(i, {}),
+                    cost_weights=cost_weights,
+                    default_length=tl,
+                )
+                for i, tl in zip(leftover, lengths, strict=False)
+            ]
+            # Balance the leftover across all DPs (variable count per DP).
+            parts = get_seqlen_balanced_partitions(tail_weights, dp_size, equal_size=False)
             for dp_i, idx_list in enumerate(parts):
                 dp_samples = [leftover[j] for j in idx_list]
                 buckets.setdefault(dp_i, []).extend(dp_samples)

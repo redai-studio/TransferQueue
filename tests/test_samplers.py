@@ -2187,5 +2187,116 @@ class TestStreamingTokenBudgetSamplerPerRoundDummy:
         assert min(dummy) == 0 and max(dummy) >= 1  # short dp padded, not ended early
 
 
+class TestRuntimeCostBalancedSamplers:
+    """Tests for runtime-cost-weighted cross-DP balancing across samplers."""
+
+    @staticmethod
+    def _mock_partition(meta_by_idx: dict[int, dict[str, Any]]):
+        class _Partition:
+            def get_custom_meta(self, indices: list[int]) -> dict[int, dict[str, Any]]:
+                return {idx: meta_by_idx.get(idx, {}) for idx in indices}
+
+        return _Partition()
+
+    def test_seqlen_balanced_sampler_splits_heavy_vision_groups_with_cost_weights(self):
+        # 4 equal-token samples (all 1024 tokens): samples 0 & 1 carry heavy vision_patches (4096),
+        # while samples 2 & 3 are text-only (0 vision_patches).
+        # With heavy vision weight, DP 0 and DP 1 must each receive exactly ONE heavy-vision sample.
+        meta = {
+            0: {"total_lengths": 1024, "vision_patches": 4096},
+            1: {"total_lengths": 1024, "vision_patches": 4096},
+            2: {"total_lengths": 1024, "vision_patches": 0},
+            3: {"total_lengths": 1024, "vision_patches": 0},
+        }
+        partition = self._mock_partition(meta)
+        weights = (1.0, 2.0, 0.5, 0.0, 25.0, 0.0)
+        sampler = SeqlenBalancedSampler(n_samples_per_prompt=1, dp_size=2, cost_weights=weights)
+
+        r0, _ = sampler.sample(
+            [0, 1, 2, 3], batch_size=2, task_name="t", partition_id="p0", dp_rank=0, batch_index=0, partition=partition
+        )
+        r1, _ = sampler.sample(
+            [0, 1, 2, 3], batch_size=2, task_name="t", partition_id="p0", dp_rank=1, batch_index=0, partition=partition
+        )
+
+        assert sorted(r0 + r1) == [0, 1, 2, 3]
+        assert (0 in r0) != (1 in r0)
+
+    def test_seqlen_balanced_sampler_per_call_cost_weights_and_runtime_cost_meta(self):
+        # Explicit per-sample runtime_cost in custom_meta overrides seqlen automatically.
+        meta = {
+            0: {"total_lengths": 512, "runtime_cost": 120.0},
+            1: {"total_lengths": 512, "runtime_cost": 120.0},
+            2: {"total_lengths": 512, "runtime_cost": 10.0},
+            3: {"total_lengths": 512, "runtime_cost": 10.0},
+        }
+        partition = self._mock_partition(meta)
+        sampler = SeqlenBalancedSampler(n_samples_per_prompt=1, dp_size=2)
+        r0, _ = sampler.sample(
+            [0, 1, 2, 3], batch_size=2, task_name="t", partition_id="p1", dp_rank=0, batch_index=0, partition=partition
+        )
+        r1, _ = sampler.sample(
+            [0, 1, 2, 3], batch_size=2, task_name="t", partition_id="p1", dp_rank=1, batch_index=0, partition=partition
+        )
+        assert sorted(r0 + r1) == [0, 1, 2, 3]
+        assert (0 in r0) != (1 in r0)
+
+        # update_cost_weights validates length & non-negativity.
+        with pytest.raises(ValueError):
+            sampler.update_cost_weights((1.0, 2.0))
+        with pytest.raises(ValueError):
+            sampler.update_cost_weights((1.0, -1.0, 0.0, 0.0, 0.0, 0.0))
+
+    def test_streaming_sampler_balances_runtime_cost_while_respecting_token_budget(self):
+        # 4 equal-token samples (all 1000 tokens): 0 & 1 are heavy vision, 2 & 3 are text-only.
+        # Token budget is 1000 (1 sample per microbatch). Cross-DP balance must split 0 & 1 across
+        # DP 0 and DP 1 while _select_up_to_budget still slices strictly by total_lengths (1000).
+        meta = {
+            0: {"total_lengths": 1000, "vision_patches": 8192},
+            1: {"total_lengths": 1000, "vision_patches": 8192},
+            2: {"total_lengths": 1000, "vision_patches": 0},
+            3: {"total_lengths": 1000, "vision_patches": 0},
+        }
+        partition = self._mock_partition(meta)
+        weights = (1.0, 1.0, 0.1, 0.0, 20.0, 0.0)
+        sampler = StreamingTokenBudgetSampler(n_samples_per_prompt=1, balance_unit_multiplier=2, cost_weights=weights)
+
+        dp0_all: list[int] = []
+        dp1_all: list[int] = []
+        for b_idx in range(2):
+            s0, _ = sampler.sample(
+                [0, 1, 2, 3],
+                batch_size=1,
+                task_name="train",
+                partition_id="p0",
+                dp_rank=0,
+                dp_size=2,
+                token_budget=1000,
+                batch_index=b_idx,
+                partition=partition,
+                production_done=True,
+            )
+            s1, _ = sampler.sample(
+                [0, 1, 2, 3],
+                batch_size=1,
+                task_name="train",
+                partition_id="p0",
+                dp_rank=1,
+                dp_size=2,
+                token_budget=1000,
+                batch_index=b_idx,
+                partition=partition,
+                production_done=True,
+            )
+            # Token budget strictly honored: at most 1000 tokens per microbatch slice.
+            assert sum(meta[i]["total_lengths"] for i in s0) <= 1000
+            assert sum(meta[i]["total_lengths"] for i in s1) <= 1000
+            dp0_all.extend(s0)
+            dp1_all.extend(s1)
+
+        assert sorted(dp0_all + dp1_all) == [0, 1, 2, 3]
+        assert (0 in dp0_all) != (1 in dp0_all)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
