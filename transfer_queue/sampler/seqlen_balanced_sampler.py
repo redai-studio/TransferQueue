@@ -16,9 +16,10 @@
 import heapq
 import logging
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from transfer_queue.sampler.grpo_group_n_sampler import GRPOGroupNSampler
+from transfer_queue.sampler.runtime_cost import compute_sample_runtime_weight, validate_cost_weights
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TQ_LOGGING_LEVEL", logging.WARNING))
@@ -56,13 +57,23 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
       the initial GRPO selection.
     """
 
-    def __init__(self, n_samples_per_prompt: int = 1, dp_size: int = 1):
+    def __init__(
+        self,
+        n_samples_per_prompt: int = 1,
+        dp_size: int = 1,
+        cost_weights: Sequence[float] | None = None,
+    ):
         super().__init__(n_samples_per_prompt=n_samples_per_prompt)
         if dp_size <= 0:
             raise ValueError(f"dp_size must be positive, got {dp_size}")
         self.dp_size = dp_size
+        self._cost_weights = validate_cost_weights(cost_weights)
         # Cache: (partition_id, task_name, batch_index) -> list[list[int]]
         self._balanced_cache: dict[tuple, list[list[int]]] = {}
+
+    def update_cost_weights(self, cost_weights: Sequence[float] | None) -> None:
+        """Update runtime cost weights used for subsequent DP balance rounds."""
+        self._cost_weights = validate_cost_weights(cost_weights)
 
     def sample(
         self,
@@ -73,6 +84,7 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
         *args: Any,
         partition_fn: Callable[[list[int], int], list[list[int]]] | None = None,
         assignment_transform=None,
+        cost_weights: Sequence[float] | None = None,
         **kwargs: Any,
     ) -> tuple[list[int], list[int]]:
         """Sample indices for a specific DP rank with seqlen balancing.
@@ -136,35 +148,44 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
                 end = start + chunk_size if i < self.dp_size - 1 else len(grpo_sampled)
                 partitions.append(grpo_sampled[start:end])
         else:
+            active_cost_weights = (
+                None
+                if partition_fn is not None
+                else (validate_cost_weights(cost_weights) if cost_weights is not None else self._cost_weights)
+            )
             custom_meta = partition.get_custom_meta(grpo_sampled)
-            total_lengths = []
+            sample_weights = []
             for idx in grpo_sampled:
                 meta = custom_meta.get(idx, {})
-                if partition_fn is not None and "total_lengths" not in meta:
-                    raise ValueError("partition_fn requires total_lengths for every sample")
-                tl = meta.get("total_lengths", 1)
-                total_lengths.append(tl)
+                if partition_fn is not None:
+                    if "total_lengths" not in meta:
+                        raise ValueError("partition_fn requires total_lengths for every sample")
+                    sample_weights.append(int(meta["total_lengths"]))
+                else:
+                    sample_weights.append(
+                        compute_sample_runtime_weight(meta, cost_weights=active_cost_weights, default_length=1)
+                    )
 
             # Step 3: Karmarkar-Karp balanced partitioning at the GROUP
             # level.  Each prompt group consists of ``n_samples_per_prompt``
-            # consecutive samples.  We aggregate their total_lengths into a
-            # single group weight so that the KK algorithm keeps groups
-            # intact, preserving the invariant that every DP rank receives
-            # complete groups (required by pass@k metrics and GRPO
-            # advantage normalisation).
+            # consecutive samples.  We aggregate their weights into a single
+            # group weight so that the KK algorithm keeps groups intact,
+            # preserving the invariant that every DP rank receives complete
+            # groups (required by pass@k metrics and GRPO advantage
+            # normalisation).
             group_size = self.n_samples_per_prompt
-            num_groups = len(total_lengths) // group_size
-            remainder = len(total_lengths) % group_size
+            num_groups = len(sample_weights) // group_size
+            remainder = len(sample_weights) % group_size
 
             if num_groups > 0 and remainder == 0:
-                # Aggregate per-group total token counts
-                group_lengths = [sum(total_lengths[g * group_size : (g + 1) * group_size]) for g in range(num_groups)]
+                # Aggregate per-group weights (tokens or predicted runtime cost)
+                group_weights = [sum(sample_weights[g * group_size : (g + 1) * group_size]) for g in range(num_groups)]
                 if partition_fn is None:
                     balanced_group_partitions = get_seqlen_balanced_partitions(
-                        group_lengths, self.dp_size, equal_size=True
+                        group_weights, self.dp_size, equal_size=True
                     )
                 else:
-                    balanced_group_partitions = partition_fn(group_lengths, self.dp_size)
+                    balanced_group_partitions = partition_fn(group_weights, self.dp_size)
                     if len(balanced_group_partitions) != self.dp_size or not all(balanced_group_partitions):
                         raise ValueError("partition_fn must return one nonempty partition per DP rank")
                     seen = bytearray(num_groups)
@@ -185,7 +206,7 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
                     partitions.append(sample_indices)
             else:
                 # Fallback: no valid grouping — balance at sample level
-                balanced_partitions = get_seqlen_balanced_partitions(total_lengths, self.dp_size, equal_size=False)
+                balanced_partitions = get_seqlen_balanced_partitions(sample_weights, self.dp_size, equal_size=False)
                 partitions = [[grpo_sampled[i] for i in part_indices] for part_indices in balanced_partitions]
 
         # Transform before publishing any per-rank result. The sampler owns

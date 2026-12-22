@@ -16,6 +16,7 @@
 from .base import BaseSampler
 from .grpo_group_n_sampler import GRPOGroupNSampler
 from .rank_aware_sampler import RankAwareSampler
+from .runtime_cost import compute_sample_runtime_weight, validate_cost_weights
 from .seqlen_balanced_sampler import SeqlenBalancedSampler
 from .sequential_sampler import SequentialSampler
 from .streaming_token_budget_sampler import StreamingTokenBudgetSampler
@@ -27,4 +28,6 @@ __all__ = [
     "RankAwareSampler",
     "SeqlenBalancedSampler",
     "StreamingTokenBudgetSampler",
+    "compute_sample_runtime_weight",
+    "validate_cost_weights",
 ]
