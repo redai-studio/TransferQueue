@@ -149,17 +149,22 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
                 partitions.append(grpo_sampled[start:end])
         else:
             active_cost_weights = (
-                validate_cost_weights(cost_weights) if cost_weights is not None else self._cost_weights
+                None
+                if partition_fn is not None
+                else (validate_cost_weights(cost_weights) if cost_weights is not None else self._cost_weights)
             )
             custom_meta = partition.get_custom_meta(grpo_sampled)
             sample_weights = []
             for idx in grpo_sampled:
                 meta = custom_meta.get(idx, {})
-                if partition_fn is not None and "total_lengths" not in meta:
-                    raise ValueError("partition_fn requires total_lengths for every sample")
-                sample_weights.append(
-                    compute_sample_runtime_weight(meta, cost_weights=active_cost_weights, default_length=1)
-                )
+                if partition_fn is not None:
+                    if "total_lengths" not in meta:
+                        raise ValueError("partition_fn requires total_lengths for every sample")
+                    sample_weights.append(int(meta["total_lengths"]))
+                else:
+                    sample_weights.append(
+                        compute_sample_runtime_weight(meta, cost_weights=active_cost_weights, default_length=1)
+                    )
 
             # Step 3: Karmarkar-Karp balanced partitioning at the GROUP
             # level.  Each prompt group consists of ``n_samples_per_prompt``

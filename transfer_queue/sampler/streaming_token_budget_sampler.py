@@ -216,6 +216,9 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
                 if kwargs.get("cost_weights") is not None
                 else self._cost_weights
             )
+            prepare_kwargs: dict[str, Any] = {}
+            if active_cost_weights is not None:
+                prepare_kwargs["cost_weights"] = active_cost_weights
             self._prepare_batch_index(
                 partition_id,
                 task_name,
@@ -228,7 +231,7 @@ class StreamingTokenBudgetSampler(GRPOGroupNSampler):
                 production_done,
                 window_id,
                 window_quota,
-                cost_weights=active_cost_weights,
+                **prepare_kwargs,
             )
             return self._states.get(partition_id, {}).get(task_name, {}).get(dp_rank, {}).get(batch_index, ([], []))
 
